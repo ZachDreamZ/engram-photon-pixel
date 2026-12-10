@@ -290,17 +290,29 @@ def _cpu_state(obj):
     return obj
 
 
+def _cpu_state_dict(model):
+    """Copy model.state_dict() to CPU without moving live Parameter objects.
+
+    Calling model.to("cpu") / model.to(device) on DirectML (and other
+    non-CPU backends) can replace Parameter instances inside module._parameters,
+    orphaning the optimizer's param_groups references and freezing training
+    after the first checkpoint save. Passing a detached CPU state_dict to
+    save_pretrained avoids touching live Parameters while preserving tied
+    tensor aliasing.
+    """
+    cache = {}
+    out = {}
+    for k, v in model.state_dict().items():
+        vid = id(v)
+        if vid not in cache:
+            cache[vid] = v.detach().to("cpu")
+        out[k] = cache[vid]
+    return out
+
+
 def save_checkpoint(model, opt, cfg, args, step, best, path):
     os.makedirs(path, exist_ok=True)
-    device = next(model.parameters()).device
-    moved = device.type != "cpu"
-    if moved:
-        model.to("cpu")
-    try:
-        model.save_pretrained(path)
-    finally:
-        if moved:
-            model.to(device)
+    model.save_pretrained(path, state_dict=_cpu_state_dict(model))
     torch.save(
         {
             "step": step,

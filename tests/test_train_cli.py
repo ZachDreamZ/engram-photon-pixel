@@ -149,3 +149,49 @@ def test_cpu_state_handles_namedtuple_and_ngram_table_size_cli():
     args = train.parse_args(["--data", "README.md", "--preset", "l72", "--ngram-table-size", "4096"])
     cfg, _ = train.build_config(args)
     assert cfg.ngram_table_size == 4096
+
+
+def test_save_checkpoint_preserves_parameter_identity_and_optimizer_updates(tmp_path, monkeypatch):
+    from pixel import HybridMuonAdamW, PixelForCausalLM
+
+    args = train.parse_args([
+        "--data", "README.md", "--preset", "l72",
+        "--hidden-size", "48", "--layers", "2", "--heads", "4", "--ctx", "144",
+    ])
+    cfg, _ = train.build_config(args)
+    model = PixelForCausalLM(cfg)
+    opt = HybridMuonAdamW(model, muon_lr=0.04, adam_lr=3e-3)
+
+    ids_before = {k: id(p) for k, p in model.named_parameters()}
+
+    def _forbid_move(*_a, **_kw):
+        raise AssertionError("save_checkpoint must not call model.to() on live training models")
+
+    monkeypatch.setattr(model, "to", _forbid_move)
+
+    x = torch.randint(0, 256, (2, 48, 3), dtype=torch.float32)
+    loss = model(x, labels=x).loss
+    loss.backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+    ckpt = tmp_path / "ckpt_step1"
+    train.save_checkpoint(model, opt, cfg, args, step=1, best=float(loss.detach()), path=str(ckpt))
+
+    # 1. Every Parameter object identity must be unchanged across checkpoint save
+    ids_after = {k: id(p) for k, p in model.named_parameters()}
+    assert ids_after == ids_before
+
+    # 2. Saved safetensors checkpoint round-trips bit-for-bit
+    reloaded = PixelForCausalLM.from_pretrained(str(ckpt))
+    for k, v in model.state_dict().items():
+        assert torch.equal(v, reloaded.state_dict()[k]), f"saved weight mismatch on {k}"
+
+    # 3. Optimizer must still update the live model on subsequent steps (no post-save freeze)
+    snap = {k: p.detach().clone() for k, p in model.named_parameters()}
+    loss2 = model(x, labels=x).loss
+    loss2.backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    max_delta = max(float((p.detach() - snap[k]).abs().max()) for k, p in model.named_parameters())
+    assert max_delta > 0.0, "model weights froze after save_checkpoint"
