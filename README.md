@@ -6,7 +6,7 @@
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/TPM_vs_Byte--LM-5%2C426%C3%97-38bdf8?style=for-the-badge" alt="5426x TPM"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/KV--Cache-576%C3%97_Smaller-10b981?style=for-the-badge" alt="576x Smaller KV-Cache"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/Quality--0.43_BPB_Gain-f59e0b?style=for-the-badge" alt="-0.43 BPB Gain"></a>
-  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-32%2F32_Passing-22c55e?style=for-the-badge" alt="32/32 Passing"></a>
+  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-33%2F33_Passing-22c55e?style=for-the-badge" alt="33/33 Passing"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge" alt="MIT License"></a>
 </p>
 
@@ -159,23 +159,38 @@ reloaded = PixelForCausalLM.from_pretrained("./engram-photon-ckpt")
 One CLI wires up the whole verified stack — `preset_config("l72")` + `HybridMuonAdamW` + `chunked_loss_bytes=1024` + gradient checkpointing + `detect_device()` / `get_amp_config()` + gradient accumulation + resumable checkpoints. No `Trainer`, no custom kernels, 8 GB of VRAM is enough:
 
 ```bash
-# L/72 (1,152x smaller KV-cache): 4,032-byte context, 16 KB per optimizer step
-python train.py --data corpus/*.txt --preset l72 \
-    --hidden-size 512 --layers 8 --heads 8 \
-    --ctx 4032 --batch-size 2 --grad-accum 8 --steps 20000 \
-    --output-dir runs/l72
+# L/72 (1,152x smaller KV-cache): 4,032-byte context, 32 KB per optimizer step
+python train.py --data C:/Python314/Lib --ext .py --preset l72 \
+    --hidden-size 384 --layers 6 --heads 6 \
+    --ctx 4032 --batch-size 8 --grad-accum 1 --steps 20000 \
+    --device directml --output-dir runs/l72
 
 # Resume after a crash or a power cut (weights + Muon/AdamW state + step + best val)
-python train.py --data corpus/*.txt --resume runs/l72/last
+python train.py --data C:/Python314/Lib --ext .py --resume runs/l72/last
 
 # CPU smoke run: 5 steps in a few seconds
 python train.py --data README.md --preset l36 --hidden-size 96 --layers 4 \
     --heads 4 --ctx 144 --steps 5 --batch-size 2 --grad-accum 1
 ```
 
-It logs `loss / BPB / LR / KB/s / peak VRAM` to stdout and `metrics.jsonl`, validates every `--eval-every` steps, and keeps `last/` (resumable) plus `best/` (lowest val BPB) checkpoints.
+`--ext .py` is strongly recommended for directory corpora: without it, pointing `--data` at a stdlib tree silently ingests `.pyc` / `.pyd` / `.dll` binaries. It logs the mean loss over the current `--log-every` window plus the last step, `BPB / LR / KB/s / peak VRAM` to stdout and `metrics.jsonl`, validates every `--eval-every` steps, and keeps `last/` (resumable) plus `best/` (lowest val BPB) checkpoints.
 
-### Run Tests (32/32 Passing — Causality, Cache Equivalence, L/72 & L/48, Chunked Loss, Muon, Any-GPU Runtime, Trainer CLI)
+**Measured on an RX 590 GME 8 GB (`torch-directml 0.2.5`, `torch 2.4.1`) vs the Ryzen 5 5600G CPU** — 15.95M params, `L/72`, 4,032-byte context, fp32, pure PyTorch, gradient checkpointing unless noted:
+
+| Device / config | Steady | vs CPU |
+| :--- | ---: | ---: |
+| CPU, `b=1` + checkpointing | 5.6 KB/s | 1.0x |
+| DirectML, `b=1` + checkpointing | 4–7 KB/s | ~1.0x |
+| DirectML, `b=4`, no checkpointing | 21.1 KB/s | 3.8x |
+| DirectML, `b=4` + checkpointing | 18.0 KB/s | 3.2x |
+| **DirectML, `b=8` + checkpointing** | **28.1 KB/s** | **5.0x** |
+| DirectML, `b=16` + checkpointing | 25.5 KB/s | 4.6x |
+
+Batch size, not recompute, was the real bottleneck: `b=1` starves DirectML's dispatch, while checkpointing costs only ~15% at `b=4`. VRAM peak is reported on CUDA/XPU; DirectML exposes per-tile values that are not byte-summable, so it prints none. Save/resume is verified end to end on DirectML (`privateuse1` storages are opaque to safetensors, so the model is temporarily moved to CPU for the save; all 64.7 MB of optimizer state is copied to CPU before `torch.save`, and restored on resume).
+
+Windows + AMD needs a separate interpreter: `torch-directml` has no wheel for CPython 3.13+, so create the env with Python 3.12 (`py -3.12 -m venv .venv`), then `pip install torch-directml transformers safetensors pytest` — it pins `torch 2.4.1` and works alongside the main install.
+
+### Run Tests (33/33 Passing — Causality, Cache Equivalence, L/72 & L/48, Chunked Loss, Muon, Any-GPU Runtime, Trainer CLI)
 ```bash
 pytest -v
 ```

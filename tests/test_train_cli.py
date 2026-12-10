@@ -62,6 +62,19 @@ def test_lr_schedule_warms_up_then_decays_to_floor():
     assert all(b <= a + 1e-9 for a, b in zip(scales[10:], scales[11:]))
 
 
+def test_resolve_paths_filters_binary_files(tmp_path):
+    (tmp_path / "code.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "notes.pyi").write_text("x: int\n", encoding="utf-8")
+    (tmp_path / "blob.pyc").write_bytes(b"\x00\x01\x02")
+    (tmp_path / "lib.pyd").write_bytes(b"MZ\x90\x00")
+    py = train.resolve_paths([str(tmp_path)], exts=[".py"])
+    assert [os.path.basename(p) for p in py] == ["code.py"]
+    both = train.resolve_paths([str(tmp_path)], exts=[".py", "pyi"])
+    assert [os.path.basename(p) for p in both] == ["code.py", "notes.pyi"]
+    every = train.resolve_paths([str(tmp_path)])
+    assert len(every) == 4
+
+
 def test_byte_corpus_shapes_and_val_holdout():
     raw = (b"def photon(x):\n    return x * 3\n" * 40)
     corpus = train.ByteCorpus(raw, ctx_bytes=72, val_frac=0.25, seed=7)
@@ -97,7 +110,8 @@ def test_train_cli_smoke_and_resume(tmp_path):
     common = [
         "--data", str(data), "--preset", "l36", "--hidden-size", "40", "--layers", "4",
         "--heads", "4", "--ctx", "72", "--batch-size", "2", "--grad-accum", "1",
-        "--eval-every", "2", "--save-every", "2", "--log-every", "1", "--threads", "2",
+        "--device", "cpu", "--eval-every", "2", "--save-every", "2", "--log-every", "1",
+        "--threads", "2",
     ]
     first = _run_train(common + ["--steps", "2", "--output-dir", str(out)])
     assert first.returncode == 0, first.stderr[-3000:]
@@ -108,10 +122,15 @@ def test_train_cli_smoke_and_resume(tmp_path):
 
     rows = [json.loads(l) for l in (out / "metrics.jsonl").read_text().splitlines() if l]
     assert any("val_bpb" in r for r in rows)
+    train_rows = [r for r in rows if "step_loss" in r]
+    assert train_rows, "no per-step loss rows logged"
+    # --log-every 1 => the window holds exactly one step, so no EMA smoothing may remain
+    for r in train_rows:
+        assert r["loss"] == pytest.approx(r["step_loss"], abs=1e-12)
 
     resume = _run_train(["--data", str(data), "--resume", str(out / "last"), "--steps", "3",
                          "--batch-size", "2", "--grad-accum", "1", "--eval-every", "0",
-                         "--save-every", "0", "--log-every", "1", "--threads", "2",
+                         "--device", "cpu", "--save-every", "0", "--log-every", "1", "--threads", "2",
                          "--output-dir", str(tmp_path / "run_resumed")])
     assert resume.returncode == 0, resume.stderr[-3000:]
     assert "resume_from=2" in resume.stdout

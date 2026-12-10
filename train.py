@@ -61,6 +61,9 @@ def parse_args(argv=None):
                    help="context length in BYTES per sample (rounded down to the preset granularity)")
     d.add_argument("--val-frac", type=float, default=0.02,
                    help="fraction of the corpus held out for validation")
+    d.add_argument("--ext", nargs="+", default=None,
+                   help="only load these file extensions, e.g. --ext .py .pyi .md "
+                        "(strongly recommended when --data is a directory)")
     d.add_argument("--batch-size", type=int, default=2, help="micro-batch size")
 
     m = p.add_argument_group("model")
@@ -109,7 +112,13 @@ def parse_args(argv=None):
 # --------------------------------------------------------------------------- #
 # Data
 # --------------------------------------------------------------------------- #
-def resolve_paths(patterns):
+def resolve_paths(patterns, exts=None):
+    """Expand files/globs/directories, optionally keeping only given extensions.
+
+    Filtering matters for real corpora: pointing --data at a stdlib tree without
+    --ext .py silently ingests .pyc / .pyd / .dll / .whl binaries.
+    """
+    exts = {e.lower() if e.startswith(".") else "." + e.lower() for e in exts} if exts else None
     paths = []
     for pat in patterns:
         if os.path.isdir(pat):
@@ -117,15 +126,17 @@ def resolve_paths(patterns):
             hits = [h for h in hits if os.path.isfile(h)]
         else:
             hits = sorted(glob.glob(pat)) or ([pat] if os.path.isfile(pat) else [])
+        if exts is not None:
+            hits = [h for h in hits if os.path.splitext(h)[1].lower() in exts]
         if not hits:
-            raise SystemExit(f"train.py: no files match {pat!r}")
+            raise SystemExit(f"train.py: no files match {pat!r}" + (f" with --ext {sorted(exts)}" if exts else ""))
         paths.extend(hits)
     return paths
 
 
-def load_corpus(patterns):
+def load_corpus(patterns, exts=None):
     blobs = []
-    for path in resolve_paths(patterns):
+    for path in resolve_paths(patterns, exts):
         with open(path, "rb") as f:
             blob = f.read()
         if blob:
@@ -226,7 +237,8 @@ def lr_scale(step, total, warmup_frac, min_frac):
     return min_frac + (1.0 - min_frac) * cosine
 
 
-def peak_vram_mb(backend):
+def vram_mb(backend):
+    """Peak VRAM (CUDA/XPU) in MB. DirectML reports per-tile lists, not bytes, so it is n/a."""
     try:
         if backend in ("cuda", "rocm"):
             return torch.cuda.max_memory_allocated() / 2 ** 20
@@ -258,14 +270,37 @@ def param_report(model, opt):
 # --------------------------------------------------------------------------- #
 # Checkpointing
 # --------------------------------------------------------------------------- #
+def _cpu_state(obj):
+    """Recursively move tensors in an optimizer/model state dict to CPU.
+
+    DirectML (privateuse1) tensors are opaque: neither safetensors nor torch.save
+    can read their storage, so checkpoints are always written from CPU copies.
+    """
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to("cpu")
+    if isinstance(obj, dict):
+        return {k: _cpu_state(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_cpu_state(v) for v in obj)
+    return obj
+
+
 def save_checkpoint(model, opt, cfg, args, step, best, path):
     os.makedirs(path, exist_ok=True)
-    model.save_pretrained(path)
+    device = next(model.parameters()).device
+    moved = device.type != "cpu"
+    if moved:
+        model.to("cpu")
+    try:
+        model.save_pretrained(path)
+    finally:
+        if moved:
+            model.to(device)
     torch.save(
         {
             "step": step,
             "best_val": best,
-            "optimizer": opt.state_dict(),
+            "optimizer": _cpu_state(opt.state_dict()),
             "model_config": cfg.to_dict(),
             "args": vars(args),
         },
@@ -320,7 +355,7 @@ def main(argv=None):
         cfg, args.ctx = build_config(args)
         model = PixelForCausalLM(cfg)
 
-    corpus = ByteCorpus(load_corpus(args.data), args.ctx, args.val_frac, args.seed)
+    corpus = ByteCorpus(load_corpus(args.data, args.ext), args.ctx, args.val_frac, args.seed)
     model.to(device)
 
     if not args.no_grad_checkpoint:
@@ -367,7 +402,9 @@ def main(argv=None):
     t0 = time.time()
     last_log = t0
     last_log_tokens = tokens_seen
-    running = 0.0
+    window_loss = 0.0
+    window_steps = 0
+    peak_vram = 0.0
     reset_peak_vram(backend)
 
     for step in range(start_step, args.steps):
@@ -400,25 +437,30 @@ def main(argv=None):
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         opt.step()
         tokens_seen += bytes_per_step
-        running = 0.9 * running + 0.1 * step_loss if running else step_loss
+        window_loss += step_loss
+        window_steps += 1
 
         if args.log_every and (step + 1) % args.log_every == 0:
             now = time.time()
             dt, db = now - last_log, tokens_seen - last_log_tokens
             bps = db / max(1e-9, dt)
-            vram = peak_vram_mb(backend)
-            vram_txt = f" | {vram:.2f} GB VRAM" if vram is not None else ""
+            window_mean = window_loss / max(1, window_steps)
+            vram = vram_mb(backend)
+            if vram is not None:
+                peak_vram = max(peak_vram, vram)
+            vram_txt = f" | {peak_vram:.2f} GB VRAM" if vram is not None else ""
             print(
-                f"step {step + 1:>6}/{args.steps} | loss {running:.4f} | bpb {running / LN2:.4f} "
-                f"| lr {step_lr:.2e} | {bps / 1024:.1f} KB/s{vram_txt}"
+                f"step {step + 1:>6}/{args.steps} | loss {window_mean:.4f} (last {step_loss:.4f}) "
+                f"| bpb {window_mean / LN2:.4f} | lr {step_lr:.2e} | {bps / 1024:.1f} KB/s{vram_txt}"
             )
             with open(log_path, "a") as f:
                 f.write(json.dumps({
-                    "step": step + 1, "loss": running, "bpb": running / LN2,
-                    "lr": step_lr, "bytes_per_sec": bps,
-                    "vram_mb": vram, "elapsed_s": now - t0, "bytes_seen": tokens_seen,
+                    "step": step + 1, "loss": window_mean, "step_loss": step_loss,
+                    "bpb": window_mean / LN2, "lr": step_lr, "bytes_per_sec": bps,
+                    "vram_mb": peak_vram or None, "elapsed_s": now - t0, "bytes_seen": tokens_seen,
                 }) + "\n")
             last_log, last_log_tokens = now, tokens_seen
+            window_loss, window_steps = 0.0, 0
 
         if args.eval_every and (step + 1) % args.eval_every == 0:
             val = evaluate(model, corpus, args, device, amp_ctx)
