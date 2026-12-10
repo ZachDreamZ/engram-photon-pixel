@@ -112,6 +112,26 @@ class ZeroMatmulHashNGram(nn.Module):
         return torch.cat(embs, dim=-1)
 
 
+
+class FastContextGate(nn.Module):
+    """Zero-matmul DeepSeek Engram context-aware gate (arXiv:2601.07372).
+    Suppresses n-gram hash collisions in out-of-distribution / multilingual contexts.
+    """
+
+    def __init__(self, dim, eps=1e-5):
+        super().__init__()
+        self.eps = eps
+        self.k_scale = nn.Parameter(torch.ones(dim))
+        self.temp = nn.Parameter(torch.tensor(2.0))
+        self.bias = nn.Parameter(torch.tensor(0.5))
+
+    def forward(self, h, e):
+        ek = e * self.k_scale
+        dot = (h * ek).sum(dim=-1, keepdim=True)
+        denom = torch.sqrt(h.pow(2).sum(dim=-1, keepdim=True) * ek.pow(2).sum(dim=-1, keepdim=True) + self.eps)
+        return torch.sigmoid((dot / denom) * self.temp + self.bias)
+
+
 class FusedLocalConvBlock(nn.Module):
     """Single-kernel strictly causal depthwise Conv1d (dilation=1, O(1) state) + SwiGLU."""
 
@@ -261,6 +281,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             self.share_kv = getattr(config, "share_kv", True)
             self.use_hash_ngrams = getattr(config, "use_hash_ngrams", True)
             self.out_ngram_skip = getattr(config, "out_ngram_skip", True) and self.use_hash_ngrams
+            self.engram_gate = getattr(config, "engram_gate", False) and self.out_ngram_skip
             self.d_local = getattr(config, "local_hidden_size", h)
             self.bytes_per_macro = 3 * self.macro_patch
             self.zero_fuse = getattr(config, "zero_fuse", True)
@@ -324,6 +345,8 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 self.alpha_l = nn.Parameter(torch.ones(self.macro_patch, 3, self.d_local))
                 if self.out_ngram_skip:
                     self.alpha_ng = nn.Parameter(torch.full((self.macro_patch, 3, self.d_local), 0.5))
+                    if self.engram_gate:
+                        self.engram_out_gate = FastContextGate(self.d_local, eps=config.layer_norm_eps)
             else:
                 self.fuse_gate = nn.Linear(2 * self.d_local, self.d_local, bias=False)
             self.fuse_norm = RMSNorm(self.d_local, eps=config.layer_norm_eps)
@@ -335,19 +358,45 @@ class PixelForCausalLM(PixelPreTrainedModel):
         if isinstance(module, PixelForCausalLM):
             module.gradient_checkpointing = value
 
-    def _fuse_and_project(self, u, l_prev, slot_indices, ng_prev=None):
-        """u, l_prev[, ng_prev]: [B, N, 3, d], slot_indices: [N] in [0..macro_patch-1] -> [B, N, 3, 256]."""
+    def _fuse_hidden(self, u, l_prev, slot_indices, ng_prev=None):
+        """u, l_prev[, ng_prev]: [B, N, 3, d], slot_indices: [N] in [0..macro_patch-1] -> [B, N, 3, d]."""
         if self.zero_fuse:
             au = self.alpha_u[slot_indices].unsqueeze(0)
             al = self.alpha_l[slot_indices].unsqueeze(0)
             acc = u * au + l_prev * al
             if self.out_ngram_skip and ng_prev is not None:
-                acc = acc + ng_prev * self.alpha_ng[slot_indices].unsqueeze(0)
-            fused = self.fuse_norm(acc)
-        else:
-            gate = torch.sigmoid(self.fuse_gate(torch.cat([u, l_prev], dim=-1)))
-            fused = self.fuse_norm(gate * u + (1.0 - gate) * l_prev + u + l_prev)
+                ng_term = ng_prev * self.alpha_ng[slot_indices].unsqueeze(0)
+                if self.engram_gate:
+                    acc = acc + self.engram_out_gate(acc, ng_term) * ng_term
+                else:
+                    acc = acc + ng_term
+            return self.fuse_norm(acc)
+        gate = torch.sigmoid(self.fuse_gate(torch.cat([u, l_prev], dim=-1)))
+        return self.fuse_norm(gate * u + (1.0 - gate) * l_prev + u + l_prev)
+
+    def _fuse_and_project(self, u, l_prev, slot_indices, ng_prev=None):
+        """u, l_prev[, ng_prev]: [B, N, 3, d], slot_indices: [N] in [0..macro_patch-1] -> [B, N, 3, 256]."""
+        fused = self._fuse_hidden(u, l_prev, slot_indices, ng_prev)
         return F.linear(fused, self.byte_embed.weight, self.out_bias)
+
+    def _chunked_cross_entropy(self, fused, targets, chunk_bytes):
+        """Pure-PyTorch chunked linear + CE loss (32x smaller logits VRAM on long contexts, any GPU)."""
+        flat_h = fused.reshape(-1, fused.size(-1))
+        flat_t = targets.reshape(-1)
+        total_n = flat_t.numel()
+        loss_acc = flat_h.new_zeros(())
+
+        def _chunk_fn(h_c, w, b, t_c):
+            return F.cross_entropy(F.linear(h_c, w, b), t_c, reduction="sum")
+
+        for start in range(0, total_n, chunk_bytes):
+            end = min(total_n, start + chunk_bytes)
+            h_c, t_c = flat_h[start:end], flat_t[start:end]
+            if flat_h.requires_grad or self.byte_embed.weight.requires_grad:
+                loss_acc = loss_acc + checkpoint(_chunk_fn, h_c, self.byte_embed.weight, self.out_bias, t_c, use_reentrant=False)
+            else:
+                loss_acc = loss_acc + _chunk_fn(h_c, self.byte_embed.weight, self.out_bias, t_c)
+        return loss_acc / total_n
 
     def _run_coarse(self, c, past_kvs=None):
         shared_kv = None
@@ -365,7 +414,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 new_kvs.append(shared_kv if blk.produce_kv else None)
         return self.coarse_norm(c), new_kvs
 
-    def _forward_hyperpixel(self, pixel_values):
+    def _forward_hyperpixel(self, pixel_values, return_hidden_for_loss=False):
         b, t, _ = pixel_values.shape
         mp = self.macro_patch
         d = self.d_local
@@ -435,6 +484,13 @@ class PixelForCausalLM(PixelPreTrainedModel):
             u_aligned[:, mp - 1 : mp - 1 + n_avail] = u_macro[:, :n_avail]
 
         slot_all = torch.arange(1, t + 1, device=pixel_values.device) % mp
+        if return_hidden_for_loss:
+            if t <= 1:
+                return None
+            l_hist = l[:, 2:-1].view(b, t - 1, 3, d)
+            ng_hist = ng[:, 2:-1].view(b, t - 1, 3, d) if self.out_ngram_skip else None
+            return self._fuse_hidden(u_aligned[:, :-1], l_hist, slot_all[:-1], ng_hist)
+
         if t > 1:
             l_hist = l[:, 2:-1].view(b, t - 1, 3, d)
             ng_hist = ng[:, 2:-1].view(b, t - 1, 3, d) if self.out_ngram_skip else None
@@ -447,7 +503,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         logits_last = self._fuse_and_project(u_aligned[:, -1:], l_last, slot_all[-1:], ng_last)
         return torch.cat([logits_hist, logits_last], dim=1) if logits_hist is not None else logits_last
 
-    def forward(self, pixel_values=None, labels=None, **kwargs):
+    def forward(self, pixel_values=None, labels=None, chunked_loss_bytes: int = 0, **kwargs):
         if pixel_values is None or pixel_values.ndim != 3 or pixel_values.shape[-1] != 3:
             raise ValueError("pixel_values must be [B,T,3]")
         b, t, _ = pixel_values.shape
@@ -464,6 +520,16 @@ class PixelForCausalLM(PixelPreTrainedModel):
             x = self.norm(x)
             logits = torch.stack([head(x) for head in self.channel_heads], dim=2)
         else:
+            if labels is not None and chunked_loss_bytes > 0:
+                if labels.shape != pixel_values.shape:
+                    raise ValueError("labels must match pixel_values")
+                fused_hist = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True)
+                if t > 1 and fused_hist is not None:
+                    targets = labels[:, 1:].round().clamp(0, 255).long()
+                    loss = self._chunked_cross_entropy(fused_hist, targets, chunked_loss_bytes)
+                else:
+                    loss = pixel_values.sum() * 0.0
+                return CausalLMOutput(loss=loss, logits=None)
             logits = self._forward_hyperpixel(pixel_values)
 
         loss = None

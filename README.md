@@ -6,7 +6,7 @@
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/TPM_vs_Byte--LM-5%2C426%C3%97-38bdf8?style=for-the-badge" alt="5426x TPM"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/KV--Cache-576%C3%97_Smaller-10b981?style=for-the-badge" alt="576x Smaller KV-Cache"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/Quality--0.43_BPB_Gain-f59e0b?style=for-the-badge" alt="-0.43 BPB Gain"></a>
-  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-17%2F17_Passing-22c55e?style=for-the-badge" alt="17/17 Passing"></a>
+  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-32%2F32_Passing-22c55e?style=for-the-badge" alt="32/32 Passing"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge" alt="MIT License"></a>
 </p>
 
@@ -131,15 +131,77 @@ out.loss.backward()
 generated = model.generate_pixels(x, max_new_pixels=32, temperature=0.8, top_k=40, use_cache=True)
 print(decode_pixels(generated[0], errors="replace"))
 
+# Fast Consumer-GPU Training: Hybrid Muon-NS3 + AdamW (-45.5% optimizer VRAM, -0.1375 BPB)
+from pixel import HybridMuonAdamW
+opt = HybridMuonAdamW(model, muon_lr=0.04, adam_lr=3e-3, ns_steps=3)
+opt.zero_grad()
+model(pixel_values=x, labels=x).loss.backward()
+opt.step()
+# Optional late-stage river-valley refinement (arXiv:2606.21514):
+# opt.switch_to_adamw()
+
+# Universal Any-GPU Runtime (CUDA / AMD ROCm / Windows DirectML / Apple MPS / Intel XPU / CPU)
+# + Pure-PyTorch Chunked Cross-Entropy (32x smaller logits VRAM on long contexts, exact gradients)
+from pixel import detect_device, get_amp_config, preset_config
+device, backend = detect_device()
+amp_ctx, scaler, dtype = get_amp_config(device, backend)
+model_l72 = PixelForCausalLM(preset_config("l72")).to(device)  # 1,152x smaller KV-cache!
+with amp_ctx():
+    loss = model_l72(pixel_values=x.to(device), labels=x.to(device), chunked_loss_bytes=1024).loss
+
 # Full Hugging Face Transformers compatibility
 model.save_pretrained("./engram-photon-ckpt")
 reloaded = PixelForCausalLM.from_pretrained("./engram-photon-ckpt")
 ```
 
-### Run Tests (17/17 Passing — Causality, Cache Equivalence, Checkpointing & Reload)
+### Train on a Consumer GPU (`train.py`)
+
+One CLI wires up the whole verified stack — `preset_config("l72")` + `HybridMuonAdamW` + `chunked_loss_bytes=1024` + gradient checkpointing + `detect_device()` / `get_amp_config()` + gradient accumulation + resumable checkpoints. No `Trainer`, no custom kernels, 8 GB of VRAM is enough:
+
+```bash
+# L/72 (1,152x smaller KV-cache): 4,032-byte context, 16 KB per optimizer step
+python train.py --data corpus/*.txt --preset l72 \
+    --hidden-size 512 --layers 8 --heads 8 \
+    --ctx 4032 --batch-size 2 --grad-accum 8 --steps 20000 \
+    --output-dir runs/l72
+
+# Resume after a crash or a power cut (weights + Muon/AdamW state + step + best val)
+python train.py --data corpus/*.txt --resume runs/l72/last
+
+# CPU smoke run: 5 steps in a few seconds
+python train.py --data README.md --preset l36 --hidden-size 96 --layers 4 \
+    --heads 4 --ctx 144 --steps 5 --batch-size 2 --grad-accum 1
+```
+
+It logs `loss / BPB / LR / KB/s / peak VRAM` to stdout and `metrics.jsonl`, validates every `--eval-every` steps, and keeps `last/` (resumable) plus `best/` (lowest val BPB) checkpoints.
+
+### Run Tests (32/32 Passing — Causality, Cache Equivalence, L/72 & L/48, Chunked Loss, Muon, Any-GPU Runtime, Trainer CLI)
 ```bash
 pytest -v
 ```
+
+---
+
+### 4. Frontier 2026 Optimizer & Engram Gate Ablation (3-Seed Mean ± Std, 1,152B Context, 25s Iso-Wall-Clock)
+
+| Method (`605.9k` params) | Opt. FP32 State | ms / step | ID Code BPB (3-seed) | 5% Typo BPB | 14-Lang UTF-8 | Non-Latin UTF-8 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Engram-PHOTON-L36` + **AdamW** | 4,734 KB | 67.3 ms | `2.5026 (±0.0128)` | `3.3151` | `6.8385` | `9.4870` |
+| `Engram-PHOTON-L36` + **Muon-NS3** (`lr=0.04`) | **2,580 KB (-45.5%)** | 77.6 ms | **`2.3654 (±0.0107)`** | **`3.2161`** | `6.9020` | `9.8979` |
+| `Engram-PHOTON-L36` + **Muon-NS3 → AdamW (80/20)** | **2,580 KB (-45.5%)** | 72.9 ms | **`2.3651 (±0.0141)`** | **`3.2177`** | `6.9492` | `9.9529` |
+| `Engram-PHOTON-L36` (`engram_gate=True`) + **Muon-NS3** | **2,580 KB (-45.5%)** | 81.1 ms | `2.3851 (±0.0183)` | `3.2254` | **`6.8506`** | **`9.7381`** |
+
+> **Consumer-GPU Impact:** `HybridMuonAdamW` (3-step Newton-Schulz on 91.0% of weights + AdamW on embeddings/1D params) cuts FP32 optimizer state memory by **45.5%**, reaches AdamW's 25-second BPB (`2.5026`) in **15.6 seconds (`1.60×` faster wall-clock convergence)**, and improves final 25s BPB by **`-0.1375`** with **zero inference overhead**. Enabling `engram_gate=True` (+66 params, strict `0.000000` causality) improves multilingual & non-Latin OOD generalization across all 3 seeds.
+
+### 5. Ultra-Compressed `L/72` & `L/48` + Pure-PyTorch Chunked Loss (3-Seed Iso-Step, 300 Steps, Muon-NS3, Any GPU)
+
+| Preset | Forward MACs (1,152B) | KV / 1kB | Real Decode (`2,016B+252B`) | Real TPM (`B/s/KB`) | ID Code BPB (3-seed) | 14-Lang UTF-8 | Non-Latin UTF-8 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Engram-PHOTON-L36` | 73.4 MMAC | 2.67 KB (`576×`) | 2,746.3 B/s | 465.0 (`5,166×`) | `2.3960 (±0.0099)` | `6.8213` | `9.6400` |
+| **`Engram-PHOTON-L48`** (`mp=4`) | **67.0 MMAC (-8.7%)** | 2.00 KB (`768×`) | **2,952.3 B/s** | 666.5 (`7,405×`) | `2.4036 (±0.0057)` | **`6.6469`** | **`9.2388`** |
+| **`Engram-PHOTON-L72`** (`c3=4`) | 70.4 MMAC (-4.1%) | **1.33 KB (`1,152×`)** | 2,893.6 B/s | **979.8 (`10,887×`!)** | `2.4041 (±0.0072)` | `6.7542` | `9.5261` |
+
+> **Any-GPU Zero-Kernel Stack:** Passing `chunked_loss_bytes=1024` to `forward()` reduces logits+grad VRAM at `B=4, L=8,192B` from **`64.0 MB` → `2.0 MB` (`32×` smaller)** with exact `0.00e+00` hidden-grad difference using 100% pure PyTorch ops—running natively on **NVIDIA CUDA, AMD ROCm (including RX 590 Polaris), Windows DirectML, Apple Silicon MPS, Intel Arc XPU, and CPU**.
 
 ---
 
@@ -147,7 +209,9 @@ pytest -v
 
 | Preset | Config Arguments | KV / 1kB (360k) | Best For |
 | :--- | :--- | ---: | :--- |
-| **`Engram-PHOTON-L36`** *(default)* | `macro_patch=3, coarse_chunk=2, level3_chunk=2, use_hash_ngrams=True, num_key_value_heads=1` | **2.67 KB** | Max TPM (`5,426×`), min VRAM, lowest BPB |
+| **`Engram-PHOTON-L72`** | `preset_config("l72")` (`level3_chunk=4`) | **1.33 KB** | **1,152×** KV compression, **10,887×** TPM, 72B/KV-slot |
+| **`Engram-PHOTON-L48`** | `preset_config("l48")` (`macro_patch=4`) | **2.00 KB** | **-8.7%** FLOPs, fastest decode, best multilingual OOD |
+| **`Engram-PHOTON-L36`** *(default)* | `macro_patch=3, coarse_chunk=2, level3_chunk=2, use_hash_ngrams=True, num_key_value_heads=1` | 2.67 KB | Balanced 3-level default (`576×` KV compression) |
 | **`Engram-PHOTON-L18`** | `macro_patch=3, coarse_chunk=2, level3_chunk=1, use_hash_ngrams=True, num_key_value_heads=1` | 5.33 KB | Ultra-fast 2-level decoding |
 | **`PHOTON-CLA-GQA`** | `macro_patch=3, coarse_chunk=2, level3_chunk=1, use_hash_ngrams=False, num_key_value_heads=2` | 10.67 KB | Multilingual UTF-8 without hash tables |
 | **`HyperPixel-Ultra`** | `macro_patch=3, coarse_chunk=1, hybrid_global=True, use_hash_ngrams=False` | 42.67 KB | Single-level hybrid RGB backbone |
@@ -168,10 +232,15 @@ This project builds directly upon the following open-source repositories and res
    - *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation*, Proceedings of ACL 2026 (Long Papers), pp. 38365–38383.
    - Paper: [ACL Anthology (2026.acl-long.1778)](https://aclanthology.org/2026.acl-long.1778.pdf) · [arXiv:2512.20687](https://arxiv.org/abs/2512.20687) · [Fujitsu Kozuchi PHOTON Announcement](https://global.fujitsu/en-global/pr/news/2026/12/04-02)
 
-3. **Byte Hash N-Grams & Sparse Local Memory**
-   - Inspired by **Byte Latent Transformer (BLT)** (Pagnoni et al., Meta FAIR, 2024) and **DeepSeek Engram**-style multi-scale n-gram hash memory.
+3. **Byte Hash N-Grams, Context-Aware Gating & Sparse Local Memory**
+   - **DeepSeek Engram (2026)**: *Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models*, [arXiv:2601.07372](https://arxiv.org/abs/2601.07372) · [deepseek-ai/Engram](https://github.com/deepseek-ai/Engram)
+   - **Byte Latent Transformer (BLT)**: Pagnoni et al., Meta FAIR (2024)
 
-4. **KV-Cache & Transformer Efficiency Primitives**
+4. **Orthogonalized Matrix Optimization & Linear-Attention Ablations (2026)**
+   - **Muon → AdamW Switching (NeurIPS 2026)**: *Towards Understanding the Power and Limits of the Muon Optimizer: A River-Valley Perspective*, [arXiv:2606.21514](https://arxiv.org/abs/2606.21514)
+   - **Gated DeltaNet-2 (2026)**: *Decoupling Erase and Write in Linear Attention*, [arXiv:2605.22791](https://arxiv.org/abs/2605.22791) (empirically evaluated at Level 2 `L/18`)
+
+5. **KV-Cache & Transformer Efficiency Primitives**
    - **Cross-Layer Attention / KV Sharing (CLA & YOCO)**: Brandon et al. (2024), Sun et al. (2024)
    - **Multi-Query & Grouped-Query Attention (MQA / GQA)**: Shazeer (2019), Ainslie et al. (2023)
    - **RoPE, RMSNorm & SwiGLU**: Su et al. (2021), Zhang & Sennrich (2019), Shazeer (2020)

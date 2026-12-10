@@ -150,3 +150,154 @@ def test_generate_and_save_reload(tmp_path):
     with torch.no_grad():
         diff = (model(pixel_values=prefix).logits - reloaded(pixel_values=prefix).logits).abs().max().item()
     assert diff < 1e-5
+
+
+def test_engram_gate_causality_and_cache():
+    """Verify optional DeepSeek Engram context-aware gate preserves 0.000000 causality and bit-exact cache."""
+    torch.manual_seed(11)
+    cfg = PixelConfig(
+        hidden_size=48,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        intermediate_size=64,
+        max_position_embeddings=48,
+        macro_patch=3,
+        coarse_chunk=2,
+        level3_chunk=2,
+        use_hash_ngrams=True,
+        out_ngram_skip=True,
+        engram_gate=True,
+    )
+    model = PixelForCausalLM(cfg).eval()
+    x = torch.randint(32, 126, (2, 15, 3)).float()
+    with torch.no_grad():
+        base = model(pixel_values=x).logits[:, :-1].reshape(2, -1, 256)
+        x2 = x.clone()
+        x2[:, 7, 1] = (x2[:, 7, 1] + 55) % 256
+        alt = model(pixel_values=x2).logits[:, :-1].reshape(2, -1, 256)
+        k_max = (7 * 3 + 1) - 3
+        assert (base[:, : k_max + 1] - alt[:, : k_max + 1]).abs().max().item() == 0.0
+
+    gen_cached = model.generate_pixels(x, max_new_pixels=10, temperature=0.0, top_k=0, use_cache=True)
+    gen_uncached = model.generate_pixels(x, max_new_pixels=10, temperature=0.0, top_k=0, use_cache=False)
+    assert torch.equal(gen_cached, gen_uncached)
+
+
+def test_hybrid_muon_adamw_optimizer():
+    """Verify HybridMuonAdamW parameter partitioning, state memory savings, descent, and AdamW switching."""
+    from pixel import HybridMuonAdamW
+
+    torch.manual_seed(0)
+    cfg = PixelConfig(
+        hidden_size=48,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        intermediate_size=64,
+        max_position_embeddings=32,
+    )
+    model = PixelForCausalLM(cfg)
+    opt = HybridMuonAdamW(model, muon_lr=0.04, adam_lr=3e-3, ns_steps=3)
+
+    total_p = sum(p.numel() for p in model.parameters())
+    assert len(opt.muon_params) > 0 and len(opt.adam_params) > 0
+    assert opt.optimizer_state_bytes() < total_p * 8 * 0.70
+
+    x = torch.randint(32, 126, (2, 12, 3)).float()
+    init_loss = model(pixel_values=x, labels=x).loss.item()
+    for _ in range(5):
+        opt.zero_grad()
+        loss = model(pixel_values=x, labels=x).loss
+        loss.backward()
+        opt.step()
+    mid_loss = model(pixel_values=x, labels=x).loss.item()
+    assert mid_loss < init_loss
+
+    opt.switch_to_adamw()
+    assert opt.switched and opt.muon is None
+    for _ in range(3):
+        opt.zero_grad()
+        loss = model(pixel_values=x, labels=x).loss
+        loss.backward()
+        opt.step()
+    end_loss = model(pixel_values=x, labels=x).loss.item()
+    assert end_loss < mid_loss
+
+
+@pytest.mark.parametrize("preset", ["l72", "l48"])
+def test_ultra_compressed_presets_causality_and_cache(preset):
+    """Verify Engram-PHOTON L/72 (1,152x KV) and L/48 (768x KV) presets have 0.000000 causality and bit-exact cache."""
+    from pixel import preset_config
+
+    torch.manual_seed(19)
+    cfg = preset_config(
+        preset,
+        hidden_size=48,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        intermediate_size=64,
+        max_position_embeddings=64,
+    )
+    model = PixelForCausalLM(cfg).eval()
+    x = torch.randint(32, 126, (2, 27, 3)).float()
+    with torch.no_grad():
+        base = model(pixel_values=x).logits[:, :-1].reshape(2, -1, 256)
+        x2 = x.clone()
+        x2[:, 14, 2] = (x2[:, 14, 2] + 63) % 256
+        alt = model(pixel_values=x2).logits[:, :-1].reshape(2, -1, 256)
+        k_max = (14 * 3 + 2) - 3
+        assert (base[:, : k_max + 1] - alt[:, : k_max + 1]).abs().max().item() == 0.0
+
+    gen_c = model.generate_pixels(x[:, :20], max_new_pixels=12, temperature=0.0, top_k=0, use_cache=True)
+    gen_u = model.generate_pixels(x[:, :20], max_new_pixels=12, temperature=0.0, top_k=0, use_cache=False)
+    assert torch.equal(gen_c, gen_u)
+
+
+def test_chunked_cross_entropy_exact_equivalence():
+    """Verify pure-PyTorch chunked_loss_bytes produces identical loss and gradients to full logits."""
+    torch.manual_seed(0)
+    cfg = PixelConfig(
+        hidden_size=48,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        intermediate_size=64,
+        max_position_embeddings=32,
+    )
+    m_full = PixelForCausalLM(cfg)
+    m_chunk = PixelForCausalLM(cfg)
+    m_chunk.load_state_dict(m_full.state_dict())
+
+    x = torch.randint(0, 256, (2, 18, 3)).float()
+    out_full = m_full(pixel_values=x, labels=x)
+    out_full.loss.backward()
+
+    out_chunk = m_chunk(pixel_values=x, labels=x, chunked_loss_bytes=32)
+    assert out_chunk.logits is None
+    out_chunk.loss.backward()
+
+    assert abs(out_full.loss.item() - out_chunk.loss.item()) < 1e-5
+    for (n, p1), (_, p2) in zip(m_full.named_parameters(), m_chunk.named_parameters()):
+        if p1.grad is not None:
+            diff = (p1.grad - p2.grad).abs().max().item()
+            assert diff < 1e-4, f"Gradient mismatch in {n}: {diff}"
+
+
+def test_any_gpu_runtime_helpers():
+    """Verify device detection, AMP config, and dynamic INT8 inference quantization."""
+    from pixel import detect_device, get_amp_config, quantize_int8_dynamic, preset_config
+
+    dev, backend = detect_device()
+    assert backend in ("cuda", "rocm", "directml", "mps", "xpu", "cpu")
+    amp_ctx, scaler, dtype = get_amp_config(dev, backend)
+    with amp_ctx():
+        cfg = preset_config("l72", hidden_size=48, num_hidden_layers=4, num_attention_heads=4, intermediate_size=64)
+        model = PixelForCausalLM(cfg)
+        x = torch.randint(0, 256, (1, 12, 3)).float()
+        out = model(pixel_values=x)
+        assert out.logits.shape == (1, 12, 3, 256)
+
+    q_model = quantize_int8_dynamic(model)
+    with torch.no_grad():
+        q_out = q_model(pixel_values=x)
+    assert q_out.logits.shape == (1, 12, 3, 256)

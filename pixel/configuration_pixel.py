@@ -27,6 +27,7 @@ class PixelConfig(PretrainedConfig):
         ngram_orders=(2, 3, 4),
         ngram_table_size=512,
         out_ngram_skip=True,
+        engram_gate=False,
         local_hidden_size=None,
         local_num_layers=1,
         local_kernel_size=8,
@@ -83,6 +84,7 @@ class PixelConfig(PretrainedConfig):
         self.ngram_orders = list(ngram_orders)
         self.ngram_table_size = ngram_table_size
         self.out_ngram_skip = out_ngram_skip
+        self.engram_gate = engram_gate
         self.local_hidden_size = local_hidden_size
         self.local_num_layers = local_num_layers
         self.local_kernel_size = local_kernel_size
