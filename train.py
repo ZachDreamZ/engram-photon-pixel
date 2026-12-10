@@ -1,0 +1,447 @@
+#!/usr/bin/env python
+"""Engram-PHOTON Pixel — consumer-GPU training CLI (100% pure PyTorch).
+
+Trains a tokenizer-free RGB byte LM directly on raw UTF-8/text files with the
+verified Engram-PHOTON stack:
+
+    preset_config() -> HybridMuonAdamW (Muon-NS3 + AdamW) -> chunked cross-entropy
+    -> gradient checkpointing -> Any-GPU runtime (CUDA / ROCm / DirectML / MPS / XPU / CPU)
+
+No Hugging Face Trainer, no Triton, no CUDA-only kernels: every step runs on an
+8 GB consumer card (RX 590 GME, GTX 1060, RTX 3050, Arc A750, Apple M-series...).
+
+Examples
+--------
+    # 3-level L/72, ~4k-byte context, gradient-accumulated to a 16k-byte step
+    python train.py --data corpus/*.txt --preset l72 --hidden-size 512 --layers 8 \
+        --heads 8 --ctx 4032 --batch-size 2 --grad-accum 8 --steps 20000
+
+    # Crash-safe resume (restores weights + optimizer + step, keeps history)
+    python train.py --data corpus/*.txt --resume runs/l72/last
+
+    # Small smoke run on CPU (any machine)
+    python train.py --data README.md --preset l36 --hidden-size 96 --layers 4 \
+        --heads 4 --ctx 144 --steps 5 --batch-size 2 --grad-accum 1
+"""
+
+import argparse
+import glob
+import json
+import math
+import os
+import time
+
+import numpy as np
+import torch
+
+from pixel import (
+    HybridMuonAdamW,
+    PixelConfig,
+    PixelForCausalLM,
+    detect_device,
+    get_amp_config,
+    preset_config,
+)
+
+LN2 = math.log(2.0)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Consumer-GPU trainer for Engram-PHOTON Pixel",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    d = p.add_argument_group("data")
+    d.add_argument("--data", nargs="+", required=True,
+                   help="text/code files or glob patterns (raw bytes, no tokenizer)")
+    d.add_argument("--ctx", type=int, default=4096,
+                   help="context length in BYTES per sample (rounded down to the preset granularity)")
+    d.add_argument("--val-frac", type=float, default=0.02,
+                   help="fraction of the corpus held out for validation")
+    d.add_argument("--batch-size", type=int, default=2, help="micro-batch size")
+
+    m = p.add_argument_group("model")
+    m.add_argument("--preset", default="l72", choices=["l72", "l48", "l36", "l18"],
+                   help="verified KV-cache preset")
+    m.add_argument("--hidden-size", type=int, default=384)
+    m.add_argument("--layers", type=int, default=6)
+    m.add_argument("--heads", type=int, default=6)
+    m.add_argument("--intermediate-size", type=int, default=0, help="0 = 4 * hidden_size")
+    m.add_argument("--engram-gate", action="store_true",
+                   help="enable the zero-matmul DeepSeek Engram FastContextGate")
+
+    o = p.add_argument_group("optimization")
+    o.add_argument("--steps", type=int, default=2000, help="optimizer steps")
+    o.add_argument("--grad-accum", type=int, default=8, help="micro-batches per optimizer step")
+    o.add_argument("--lr-muon", type=float, default=0.04)
+    o.add_argument("--lr-adam", type=float, default=3e-3)
+    o.add_argument("--weight-decay", type=float, default=0.01)
+    o.add_argument("--grad-clip", type=float, default=1.0, help="0 disables clipping")
+    o.add_argument("--warmup-frac", type=float, default=0.03, help="fraction of steps for LR warmup")
+    o.add_argument("--min-lr-frac", type=float, default=0.05, help="cosine floor as a fraction of peak LR")
+    o.add_argument("--switch-at", type=float, default=0.0,
+                   help="Muon -> AdamW river-valley switch at this fraction of steps (0 disables)")
+    o.add_argument("--chunked-loss-bytes", type=int, default=1024,
+                   help="pure-PyTorch chunked CE chunk size in bytes (0 = full logits)")
+
+    r = p.add_argument_group("runtime")
+    r.add_argument("--device", default="auto",
+                   help="auto | cpu | cuda | cuda:1 | mps | xpu | directml")
+    r.add_argument("--dtype", default="auto", choices=["auto", "fp32", "bf16", "fp16"])
+    r.add_argument("--threads", type=int, default=0, help="torch CPU threads (0 = leave default)")
+    r.add_argument("--no-grad-checkpoint", action="store_true",
+                   help="disable activation checkpointing (more VRAM, faster steps)")
+    r.add_argument("--seed", type=int, default=1337)
+
+    c = p.add_argument_group("checkpointing & logging")
+    c.add_argument("--output-dir", default="./runs/photon")
+    c.add_argument("--resume", default="", help="checkpoint directory to resume from")
+    c.add_argument("--save-every", type=int, default=500)
+    c.add_argument("--log-every", type=int, default=10)
+    c.add_argument("--eval-every", type=int, default=250, help="0 disables validation")
+    c.add_argument("--eval-batches", type=int, default=8)
+    return p.parse_args(argv)
+
+
+# --------------------------------------------------------------------------- #
+# Data
+# --------------------------------------------------------------------------- #
+def resolve_paths(patterns):
+    paths = []
+    for pat in patterns:
+        if os.path.isdir(pat):
+            hits = sorted(glob.glob(os.path.join(pat, "**", "*"), recursive=True))
+            hits = [h for h in hits if os.path.isfile(h)]
+        else:
+            hits = sorted(glob.glob(pat)) or ([pat] if os.path.isfile(pat) else [])
+        if not hits:
+            raise SystemExit(f"train.py: no files match {pat!r}")
+        paths.extend(hits)
+    return paths
+
+
+def load_corpus(patterns):
+    blobs = []
+    for path in resolve_paths(patterns):
+        with open(path, "rb") as f:
+            blob = f.read()
+        if blob:
+            blobs.append(blob)
+    if not blobs:
+        raise SystemExit("train.py: corpus is empty")
+    return np.frombuffer(b"".join(blobs), dtype=np.uint8).copy()
+
+
+class ByteCorpus:
+    """Random-crop sampler over a raw byte stream packed as [B, T, 3] RGB pixels."""
+
+    def __init__(self, raw, ctx_bytes, val_frac, seed):
+        assert ctx_bytes % 3 == 0
+        self.ctx = int(ctx_bytes)
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            raw = np.frombuffer(bytes(raw), dtype=np.uint8).copy()
+        data = torch.from_numpy(raw)
+        n = data.numel()
+        if n < self.ctx + 2:
+            raise SystemExit(f"train.py: corpus has {n} bytes, need >= {self.ctx + 2}")
+        split = int(n * (1.0 - val_frac))
+        split = max(self.ctx, min(split, n - self.ctx))
+        self.train = data[:split]
+        self.val = data[split:]
+        if self.val.numel() < self.ctx:
+            self.val = self.train
+        self.gen = torch.Generator().manual_seed(seed)
+
+    def _crop(self, buf, starts):
+        ctx = self.ctx
+        x = torch.stack([buf[int(s): int(s) + ctx] for s in starts])
+        return x.view(x.size(0), ctx // 3, 3).float()
+
+    def sample(self, batch):
+        hi = self.train.numel() - self.ctx
+        starts = torch.randint(0, hi + 1, (batch,), generator=self.gen)
+        return self._crop(self.train, starts)
+
+    def val_batches(self, batch, n_batches):
+        hi = self.val.numel() - self.ctx
+        grid = torch.linspace(0, hi, n_batches * batch).long()
+        return [self._crop(self.val, grid[i * batch:(i + 1) * batch]) for i in range(n_batches)]
+
+
+# --------------------------------------------------------------------------- #
+# Model / optimizer / schedule helpers
+# --------------------------------------------------------------------------- #
+def amp_context(device, backend, args_dtype, default_ctx, default_dtype):
+    """Resolve the autocast context, honouring --dtype on backends that support it."""
+    if args_dtype == "auto":
+        return default_ctx, default_dtype
+
+    dtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[args_dtype]
+    if dtype is torch.float32 or backend == "directml":
+        from contextlib import nullcontext
+        return nullcontext, torch.float32
+
+    amp_device = "cuda" if backend in ("cuda", "rocm") else str(getattr(device, "type", backend))
+    try:
+        return (lambda: torch.amp.autocast(amp_device, dtype=dtype)), dtype
+    except Exception:
+        return default_ctx, default_dtype
+
+
+def preset_granularity(cfg):
+    """Smallest byte count that fills Levels 1-3 exactly (no dropped tail slots)."""
+    c2 = cfg.coarse_chunk if cfg.coarse_chunk >= 2 else 1
+    c3 = cfg.level3_chunk if (cfg.coarse_chunk >= 2 and cfg.level3_chunk >= 2) else 1
+    return 3 * cfg.macro_patch * c2 * c3
+
+
+def build_config(args):
+    cfg = preset_config(
+        args.preset,
+        hidden_size=args.hidden_size,
+        num_hidden_layers=args.layers,
+        num_attention_heads=args.heads,
+        intermediate_size=args.intermediate_size or 4 * args.hidden_size,
+        engram_gate=args.engram_gate,
+    )
+    gran = preset_granularity(cfg)
+    ctx = (args.ctx // gran) * gran
+    if ctx != args.ctx:
+        print(f"[train] ctx {args.ctx} -> {ctx} bytes (preset {args.preset} granularity {gran})")
+    if ctx < 2 * gran:
+        raise SystemExit(f"train.py: --ctx must be >= {2 * gran} bytes for preset {args.preset}")
+    cfg.max_position_embeddings = ctx // 3
+    return cfg, ctx
+
+
+def lr_scale(step, total, warmup_frac, min_frac):
+    warmup = max(1, int(total * warmup_frac))
+    if step < warmup:
+        return (step + 1) / warmup
+    progress = (step - warmup) / max(1, total - warmup)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+    return min_frac + (1.0 - min_frac) * cosine
+
+
+def peak_vram_mb(backend):
+    try:
+        if backend in ("cuda", "rocm"):
+            return torch.cuda.max_memory_allocated() / 2 ** 20
+        if backend == "xpu" and hasattr(torch, "xpu"):
+            return torch.xpu.max_memory_allocated() / 2 ** 20
+    except Exception:
+        pass
+    return None
+
+
+def reset_peak_vram(backend):
+    try:
+        if backend in ("cuda", "rocm"):
+            torch.cuda.reset_peak_memory_stats()
+        elif backend == "xpu" and hasattr(torch, "xpu"):
+            torch.xpu.reset_peak_memory_stats()
+    except Exception:
+        pass
+
+
+def param_report(model, opt):
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    muon = sum(p.numel() for p in opt.muon_params)
+    adam = sum(p.numel() for p in opt.adam_params)
+    return total, trainable, muon, adam
+
+
+# --------------------------------------------------------------------------- #
+# Checkpointing
+# --------------------------------------------------------------------------- #
+def save_checkpoint(model, opt, cfg, args, step, best, path):
+    os.makedirs(path, exist_ok=True)
+    model.save_pretrained(path)
+    torch.save(
+        {
+            "step": step,
+            "best_val": best,
+            "optimizer": opt.state_dict(),
+            "model_config": cfg.to_dict(),
+            "args": vars(args),
+        },
+        os.path.join(path, "train_state.pt"),
+    )
+
+
+def read_checkpoint(path):
+    state_path = os.path.join(path, "train_state.pt")
+    if not os.path.isfile(state_path):
+        raise SystemExit(f"train.py: no train_state.pt in {path!r}")
+    return torch.load(state_path, map_location="cpu", weights_only=False)
+
+
+# --------------------------------------------------------------------------- #
+# Train / eval
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def evaluate(model, corpus, args, device, amp_ctx):
+    model.eval()
+    batches = corpus.val_batches(args.batch_size, args.eval_batches)
+    total, n = 0.0, 0
+    for x in batches:
+        x = x.to(device, non_blocking=True)
+        with amp_ctx():
+            loss = model(pixel_values=x, labels=x, chunked_loss_bytes=args.chunked_loss_bytes).loss
+        total += float(loss.detach())
+        n += 1
+    model.train()
+    return total / max(1, n)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    if args.threads > 0:
+        torch.set_num_threads(args.threads)
+
+    device, backend = detect_device(None if args.device == "auto" else args.device)
+    base_ctx, _, base_dtype = get_amp_config(device, backend)
+    amp_ctx, amp_dtype = amp_context(device, backend, args.dtype, base_ctx, base_dtype)
+
+    resume_state = None
+    if args.resume:
+        resume_state = read_checkpoint(args.resume)
+        cfg = PixelConfig.from_dict(resume_state["model_config"])
+        args.ctx = cfg.max_position_embeddings * 3
+        model = PixelForCausalLM.from_pretrained(args.resume)
+        print(f"[train] resumed weights+config from {args.resume}")
+    else:
+        cfg, args.ctx = build_config(args)
+        model = PixelForCausalLM(cfg)
+
+    corpus = ByteCorpus(load_corpus(args.data), args.ctx, args.val_frac, args.seed)
+    model.to(device)
+
+    if not args.no_grad_checkpoint:
+        model.gradient_checkpointing_enable()
+        if not model.gradient_checkpointing:  # guard against transformers API drift
+            model.gradient_checkpointing = True
+    model.train()
+
+    opt = HybridMuonAdamW(
+        model,
+        muon_lr=args.lr_muon,
+        adam_lr=args.lr_adam,
+        weight_decay=args.weight_decay,
+    )
+
+    start_step, best_val = 0, float("inf")
+    if resume_state is not None:
+        opt.load_state_dict(resume_state["optimizer"])
+        start_step = int(resume_state["step"])
+        best_val = float(resume_state.get("best_val", float("inf")))
+
+    total, trainable, muon_n, adam_n = param_report(model, opt)
+    switch_step = int(args.steps * args.switch_at) if 0 < args.switch_at < 1 else None
+    level = 3 * cfg.macro_patch * max(1, cfg.coarse_chunk) * (
+        cfg.level3_chunk if (cfg.coarse_chunk >= 2 and cfg.level3_chunk >= 2) else 1)
+
+    print(
+        f"[train] backend={backend} device={device} dtype={str(amp_dtype).replace('torch.', '')} "
+        f"preset={args.preset} L/{level} d={cfg.hidden_size} layers={cfg.num_hidden_layers} "
+        f"ctx={args.ctx}B batch={args.batch_size}x{args.grad_accum} "
+        f"steps={args.steps} resume_from={start_step}"
+    )
+    print(
+        f"[train] params={total:,} trainable={trainable:,} | muon={muon_n:,} adam={adam_n:,} "
+        f"| opt_state={opt.optimizer_state_bytes() / 2 ** 20:.2f} MB fp32"
+    )
+
+    os.makedirs(args.output_dir, exist_ok=True)
+    log_path = os.path.join(args.output_dir, "metrics.jsonl")
+    json.dump(vars(args), open(os.path.join(args.output_dir, "run_config.json"), "w"), indent=2)
+
+    bytes_per_step = args.batch_size * args.grad_accum * args.ctx
+    tokens_seen = start_step * bytes_per_step
+    t0 = time.time()
+    last_log = t0
+    last_log_tokens = tokens_seen
+    running = 0.0
+    reset_peak_vram(backend)
+
+    for step in range(start_step, args.steps):
+        opt.set_lr_scale(lr_scale(step, args.steps, args.warmup_frac, args.min_lr_frac))
+        if switch_step is not None and step == switch_step:
+            opt.switch_to_adamw()
+            print(f"[train] step {step}: switched all params to AdamW (river-valley refinement)")
+
+        opt.zero_grad(set_to_none=True)
+        step_loss, step_lr = 0.0, 0.0
+        nonfinite = False
+        for _ in range(args.grad_accum):
+            x = corpus.sample(args.batch_size).to(device, non_blocking=True)
+            with amp_ctx():
+                loss = model(pixel_values=x, labels=x,
+                             chunked_loss_bytes=args.chunked_loss_bytes).loss / args.grad_accum
+            if not torch.isfinite(loss):
+                nonfinite = True
+                break
+            loss.backward()
+            step_loss += float(loss.detach())
+        step_lr = opt.adam.param_groups[0]["lr"] if opt.adam is not None else opt.muon_lr
+
+        if nonfinite:
+            opt.zero_grad(set_to_none=True)
+            print(f"[train] step {step}: non-finite loss, skipped")
+            continue
+
+        if args.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+        opt.step()
+        tokens_seen += bytes_per_step
+        running = 0.9 * running + 0.1 * step_loss if running else step_loss
+
+        if args.log_every and (step + 1) % args.log_every == 0:
+            now = time.time()
+            dt, db = now - last_log, tokens_seen - last_log_tokens
+            bps = db / max(1e-9, dt)
+            vram = peak_vram_mb(backend)
+            vram_txt = f" | {vram:.2f} GB VRAM" if vram is not None else ""
+            print(
+                f"step {step + 1:>6}/{args.steps} | loss {running:.4f} | bpb {running / LN2:.4f} "
+                f"| lr {step_lr:.2e} | {bps / 1024:.1f} KB/s{vram_txt}"
+            )
+            with open(log_path, "a") as f:
+                f.write(json.dumps({
+                    "step": step + 1, "loss": running, "bpb": running / LN2,
+                    "lr": step_lr, "bytes_per_sec": bps,
+                    "vram_mb": vram, "elapsed_s": now - t0, "bytes_seen": tokens_seen,
+                }) + "\n")
+            last_log, last_log_tokens = now, tokens_seen
+
+        if args.eval_every and (step + 1) % args.eval_every == 0:
+            val = evaluate(model, corpus, args, device, amp_ctx)
+            print(f"[eval] step {step + 1}: val loss {val:.4f} | val bpb {val / LN2:.4f}")
+            with open(log_path, "a") as f:
+                f.write(json.dumps({"step": step + 1, "val_loss": val, "val_bpb": val / LN2}) + "\n")
+            if val < best_val:
+                best_val = val
+                save_checkpoint(model, opt, cfg, args, step + 1, best_val,
+                                os.path.join(args.output_dir, "best"))
+
+        if args.save_every and (step + 1) % args.save_every == 0:
+            save_checkpoint(model, opt, cfg, args, step + 1, best_val,
+                            os.path.join(args.output_dir, "last"))
+
+    save_checkpoint(model, opt, cfg, args, args.steps, best_val, os.path.join(args.output_dir, "last"))
+    elapsed = time.time() - t0
+    print(
+        f"[train] done | {args.steps - start_step} steps | {tokens_seen / 2 ** 20:.2f} MiB seen "
+        f"| {(tokens_seen - start_step * bytes_per_step) / max(1e-9, elapsed) / 1024:.1f} KB/s "
+        f"| best val bpb {best_val / LN2:.4f} | saved -> {args.output_dir}"
+    )
+
+
+if __name__ == "__main__":
+    main()
