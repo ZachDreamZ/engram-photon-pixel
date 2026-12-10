@@ -6,7 +6,7 @@
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/TPM_vs_Byte--LM-5%2C426%C3%97-38bdf8?style=for-the-badge" alt="5426x TPM"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/KV--Cache-576%C3%97_Smaller-10b981?style=for-the-badge" alt="576x Smaller KV-Cache"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/Quality--0.43_BPB_Gain-f59e0b?style=for-the-badge" alt="-0.43 BPB Gain"></a>
-  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-43%2F43_Passing-22c55e?style=for-the-badge" alt="43/43 Passing"></a>
+  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-55%2F55_Passing-22c55e?style=for-the-badge" alt="55/55 Passing"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge" alt="MIT License"></a>
 </p>
 
@@ -129,8 +129,9 @@ out.loss.backward()
 
 # Bit-exact O(1)-local + L/36-coarse KV-cached generation
 generated = model.generate_pixels(x, max_new_pixels=32, temperature=0.8, top_k=40, use_cache=True)
-# Optional pure-PyTorch INT8 (0.258x FP32) or packed INT4 (0.133x FP32, ~4,335x smaller than Byte-LM!) KV-cache:
-# generated = model.generate_pixels(x, max_new_pixels=32, use_cache=True, kv_quant="int4")
+# Optional pure-PyTorch INT8, packed INT4 (~4,335x smaller), or shift-free Hadamard INT2 (~8,200x smaller) KV-cache,
+# plus lossless O(1) suffix-lookup speculative decoding, Min-P / adaptive temperature, and Test-Time Engram (tte_alpha):
+# generated = model.generate_pixels(x, max_new_pixels=32, use_cache=True, kv_quant="int2_hadamard", min_p=0.05, adaptive_temp=True)
 print(decode_pixels(generated[0], errors="replace"))
 
 # Fast Consumer-GPU Training: Hybrid Muon-NS3 + AdamW (-45.5% optimizer VRAM, -0.1375 BPB)
@@ -161,14 +162,17 @@ reloaded = PixelForCausalLM.from_pretrained("./engram-photon-ckpt")
 One CLI wires up the whole verified stack — `preset_config("l72")` + `HybridMuonAdamW` + `chunked_loss_bytes=1024` + gradient checkpointing + `detect_device()` / `get_amp_config()` + gradient accumulation + resumable checkpoints. No `Trainer`, no custom kernels, 8 GB of VRAM is enough:
 
 ```bash
-# L/72 (1,152x smaller KV-cache): 4,032-byte context, 32 KB per optimizer step
+# L/72 (1,152x–8,200x smaller KV-cache): WSD + Post-Cooldown EMA + Polar Express-2 + CWD
 python train.py --data C:/Python314/Lib --ext .py --preset l72 \
     --hidden-size 384 --layers 6 --heads 6 --ngram-table-size 4096 \
     --ctx 4032 --batch-size 8 --grad-accum 1 --steps 20000 \
+    --lr-schedule wsd --cooldown-frac 0.15 --switch-at 0.85 \
+    --ema-decay 0.995 --cautious-wd --ns-steps 2 \
     --device directml --output-dir runs/l72
 
-# Resume after a crash or a power cut (weights + Muon/AdamW state + step + best val)
-python train.py --data C:/Python314/Lib --ext .py --resume runs/l72/last
+# Shock-free WSD resume from pre_cooldown/ (or crash resume from last/)
+python train.py --data C:/Python314/Lib --ext .py --resume runs/l72/pre_cooldown \
+    --lr-schedule wsd --steps 40000 --ns-steps 2 --device directml --output-dir runs/l72
 
 # CPU smoke run: 5 steps in a few seconds
 python train.py --data README.md --preset l36 --hidden-size 96 --layers 4 \
@@ -202,12 +206,22 @@ python train.py --data README.md --preset l36 --hidden-size 96 --layers 4 \
 - **Muon→PortableAdamW switch (`--switch-at 0.85`, step `2,125`)**: smooth validation transition (`−0.0122 BPB` across the switch) plus a **+14% throughput jump** (`27.9 KB/s` Muon → **`31.8 KB/s`** PortableAdamW; **`28.36 KB/s`** overall = `5.06×` Ryzen 5 5600G CPU).
 - Extending via `--resume` to **5,000 steps** (`161.3 MB`, `+41.7 min` at **`31.4 KB/s`**) reached **`1.7386 val BPB`** (`val_loss 1.2051`) with real Python syntax (`def`, `self`, `*args, **kwargs`, type annotations, indentation) emerging from raw UTF-8 RGB bytes.
 - **Zero-Warmup Cached Decode + Packed INT4 KV-Cache:** `_generate_photon_cached()` runs from **1 pixel** with zero uncached warmup, pre-normalized fast-dot conv ring buffers, and cached RoPE — **`15.15×` faster** short-prompt decode at 16.87M (`570.6 px/s` vs `37.7 px/s` uncached on CPU, bit-exact `torch.equal`), with `kv_quant="int4"` shrinking coarse KV-cache to **`0.133×` FP32 / `0.266×` FP16 (`4,335×` smaller than Byte-LM)**.
+- **Verified `7a202ea` RX 590 GME DirectML Stack (`55/55` tests passing, zero DirectML fallback warnings):**
+  - **Training:** Polar Express-2 (`--ns-steps 2`) averages **~29.9 KB/s** steady on DirectML (`+7.2%` vs. prior 27.9 KB/s NS3 Muon), paired with exact single-pass `FusedChunkedCEFn` (`1.26×` faster chunked CE fwd+bwd, zero `[N, 256]` logits VRAM), `--lr-schedule wsd` (saves shock-free `pre_cooldown/`), and post-cooldown `ModelEMA` (`--ema-decay 0.995`).
+  - **Decode (64 new px, temp 0.7, step-5,000 checkpoint, ~3× faster than pre-patch uncached 4.7–4.9 px/s):**
+
+| Prompt | `int2_hadamard` (~8,200× KV) | `int4` (~4,335× KV) | `int8` (~2,234× KV) | `none` (FP32) |
+| :--- | ---: | ---: | ---: | ---: |
+| `def parse_args(` (5 px) | **4.77 s · 13.4 px/s** | 4.59 s · 13.9 px/s | 4.52 s · 14.2 px/s | 4.22 s · 15.2 px/s |
+| `class Cache:…` (12 px) | **4.74 s · 13.5 px/s** | 4.83 s · 13.3 px/s | 4.72 s · 13.6 px/s | 4.85 s · 13.2 px/s |
+
+  - **Opt-in Scale & Inference Extensions:** `skip_ngram=True` (gapped `(b_{t-4}, b_{t-2}, b_t)` hash), `coarse_mhc=True` (DeepSeek Birkhoff-polytope Sinkhorn-Knopp mixing), `coarse_attn_res=True` (Kimi low-rank depth attention), O(1) lossless `_SuffixIndex` speculative decoding (`speculative=True`), `min_p`, `adaptive_temp`, and `tte_alpha` (Titans/MIRAS-inspired Test-Time Engram Memory).
 
 Batch size, not recompute, was the real bottleneck: `b=1` starves DirectML's dispatch, while checkpointing costs only ~15% at `b=4`. VRAM peak is reported on CUDA/XPU; DirectML exposes per-tile values that are not byte-summable, so it prints none. Save/resume is verified end to end on DirectML (`privateuse1` storages are opaque to safetensors, so checkpoints write from a detached CPU `state_dict` copy via `save_pretrained(path, state_dict=...)` without moving live `Parameter` objects; optimizer state is copied to CPU before `torch.save` and restored on resume).
 
 Windows + AMD needs a separate interpreter: `torch-directml` has no wheel for CPython 3.13+, so create the env with Python 3.12 (`py -3.12 -m venv .venv`), then `pip install torch-directml transformers safetensors pytest` — it pins `torch 2.4.1` and works alongside the main install.
 
-### Run Tests (43/43 Passing — Causality, Cache Equivalence, INT8 KV-Cache, L/72 & L/48, Chunked Loss, PortableAdamW/Muon, Any-GPU Runtime, Trainer CLI)
+### Run Tests (55/55 Passing — Causality, Cache Equivalence, INT8 KV-Cache, L/72 & L/48, Chunked Loss, PortableAdamW/Muon, Any-GPU Runtime, Trainer CLI)
 ```bash
 pytest -v
 ```
