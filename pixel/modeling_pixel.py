@@ -188,7 +188,11 @@ class FusedLocalConvBlock(nn.Module):
         h_new = self.norm(x_new)
         h_win = torch.cat([h_buf, h_new], dim=1)
         if not self.training:
-            key = (self.dw.weight.data_ptr(), self.dw.weight._version, h_win.device, h_win.dtype)
+            try:
+                _wkey = self.dw.weight.data_ptr()
+            except RuntimeError:  # DirectML opaque tensors have no storage pointer
+                _wkey = id(self.dw.weight)
+            key = (_wkey, self.dw.weight._version, h_win.device, h_win.dtype)
             if getattr(self, '_eval_step_key', None) != key:
                 self._eval_step_w = self.dw.weight[:, 0, :].transpose(0, 1).unsqueeze(0).contiguous()
                 self._eval_step_key = key
