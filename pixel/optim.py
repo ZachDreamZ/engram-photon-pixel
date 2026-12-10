@@ -321,6 +321,27 @@ class HybridMuonAdamW:
             "adam": self.adam.state_dict() if self.adam is not None else None,
         }
 
+    def override_resume_hyperparams(
+        self,
+        ns_steps: int | None = None,
+        polar_express: bool | None = None,
+        cautious_wd: bool | None = None,
+    ):
+        """Override Muon/AdamW hyperparameters after load_state_dict() on legacy checkpoints."""
+        if self.muon is not None:
+            for g in self.muon.param_groups:
+                if ns_steps is not None:
+                    g["ns_steps"] = ns_steps
+                if polar_express is not None:
+                    g["polar_express"] = polar_express
+                if cautious_wd is not None:
+                    g["cautious_wd"] = cautious_wd
+        if self.adam is not None and cautious_wd is not None:
+            for g in self.adam.param_groups:
+                g["cautious_wd"] = cautious_wd
+        if cautious_wd is not None:
+            self.cautious_wd = cautious_wd
+
     def load_state_dict(self, state):
         if state.get("switched", False):
             self.switch_to_adamw()
@@ -328,3 +349,68 @@ class HybridMuonAdamW:
             self.muon.load_state_dict(state["muon"])
         if self.adam is not None and state.get("adam") is not None:
             self.adam.load_state_dict(state["adam"])
+
+
+class WSDScheduler:
+    """Warmup-Stable-Decay (WSD) scheduler based on River-Valley theory (arXiv:2601.09000).
+
+    Uses linear warmup, a constant plateau LR for shock-free pre-cooldown resuming,
+    and a 1 - sqrt(progress) cooldown tail.
+    """
+
+    def __init__(
+        self,
+        peak_lr: float,
+        min_lr: float,
+        total_steps: int,
+        warmup_steps: int = 100,
+        cooldown_frac: float = 0.15,
+    ):
+        self.peak_lr = float(peak_lr)
+        self.min_lr = float(min_lr)
+        self.total_steps = max(1, int(total_steps))
+        self.warmup_steps = max(0, int(warmup_steps))
+        self.cooldown_start = int(self.total_steps * (1.0 - cooldown_frac))
+
+    def should_save_pre_cooldown(self, step: int) -> bool:
+        return step == self.cooldown_start
+
+    def get_lr_scale(self, step: int) -> float:
+        if self.peak_lr <= 0.0:
+            return 1.0
+        return self.get_lr(step) / self.peak_lr
+
+    def get_lr(self, step: int) -> float:
+        if self.warmup_steps > 0 and step < self.warmup_steps:
+            return self.peak_lr * (step + 1) / self.warmup_steps
+        if step < self.cooldown_start:
+            return self.peak_lr
+        denom = max(1, self.total_steps - self.cooldown_start)
+        progress = min(1.0, max(0.0, (step - self.cooldown_start) / denom))
+        factor = 1.0 - math.sqrt(progress)
+        return self.min_lr + (self.peak_lr - self.min_lr) * factor
+
+
+class ModelEMA:
+    """DirectML-safe Exponential Moving Average (zero aten::lerp) for post-cooldown smoothing."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.995):
+        self.decay = float(decay)
+        self.shadow = {
+            k: v.detach().clone().float()
+            for k, v in model.state_dict().items()
+            if v.is_floating_point()
+        }
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        d = self.decay
+        for k, v in model.state_dict().items():
+            if k in self.shadow and v.is_floating_point():
+                self.shadow[k].mul_(d).add_(v.detach().float(), alpha=1.0 - d)
+
+    @torch.no_grad()
+    def apply_to(self, model: torch.nn.Module) -> None:
+        for k, v in model.state_dict().items():
+            if k in self.shadow:
+                v.copy_(self.shadow[k].to(dtype=v.dtype, device=v.device))

@@ -639,8 +639,64 @@ class PixelForCausalLM(PixelPreTrainedModel):
             scaled = scaled.masked_fill(scaled < threshold, float("-inf"))
         return torch.multinomial(torch.softmax(scaled, dim=-1), 1).squeeze(-1)
 
+    @staticmethod
+    def _suffix_draft(hist_bytes: list[int], max_draft: int) -> list[int]:
+        """Zero-parameter SuffixDecoding / PLD lookup over recent byte history."""
+        n = len(hist_bytes)
+        lo = max(0, n - 512)
+        for k in (6, 4, 3, 2):
+            if n < k + 2:
+                continue
+            pat = hist_bytes[-k:]
+            for i in range(n - k - 1, lo - 1, -1):
+                if hist_bytes[i : i + k] == pat:
+                    return hist_bytes[i + k : min(n, i + k + max_draft)]
+        return []
+
     @torch.no_grad()
-    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none"):
+    def _verify_macro_batch(self, draft_bytes, b_hist, loc_bufs, last_l, last_ng, u_cur, slot_p, mp):
+        """Vectorized local + fuse + projection over `draft_bytes` within current macro-patch."""
+        L = len(draft_bytes)
+        d_t = torch.tensor(draft_bytes, dtype=torch.long, device=last_l.device).unsqueeze(0)
+        if self.use_hash_ngrams:
+            cat_b = torch.cat([b_hist, d_t], dim=1)
+            ng_seq = self.ngram_embed(cat_b)[:, -L:, :]
+            xb = self.byte_embed(d_t) + ng_seq
+        else:
+            ng_seq = None
+            xb = self.byte_embed(d_t)
+
+        bufs_cat = []
+        for idx, blk in enumerate(self.local_blocks):
+            h_cat = torch.cat([loc_bufs[idx], blk.norm(xb)], dim=1)
+            bufs_cat.append(h_cat)
+            c = blk.dw(h_cat.transpose(1, 2)).transpose(1, 2)
+            u_g, v_g = blk.pw_gate(c).chunk(2, dim=-1)
+            xb = xb + blk.pw_out(u_g * F.silu(v_g))
+        l_seq = self.local_norm(xb)
+        l_all_pos = torch.cat([last_l.unsqueeze(1), l_seq], dim=1)
+
+        pos0 = slot_p * 3
+        u_pos = u_cur.view(1, mp * 3, self.d_local)[:, pos0 : pos0 + L + 1, :]
+        if self.zero_fuse:
+            idx_range = torch.arange(pos0, pos0 + L + 1, device=last_l.device)
+            s_idx = (idx_range // 3) % mp
+            c_idx = idx_range % 3
+            acc = u_pos * self.alpha_u[s_idx, c_idx].unsqueeze(0) + l_all_pos * self.alpha_l[s_idx, c_idx].unsqueeze(0)
+            if self.out_ngram_skip and ng_seq is not None:
+                ng_all = torch.cat([last_ng.unsqueeze(1), ng_seq], dim=1)
+                ng_term = ng_all * self.alpha_ng[s_idx, c_idx].unsqueeze(0)
+                acc = acc + (self.engram_out_gate(acc, ng_term) * ng_term if self.engram_gate else ng_term)
+            fused = self.fuse_norm(acc)
+        else:
+            gate = torch.sigmoid(self.fuse_gate(torch.cat([u_pos, l_all_pos], dim=-1)))
+            fused = self.fuse_norm(gate * u_pos + (1.0 - gate) * l_all_pos + u_pos + l_all_pos)
+
+        logits = F.linear(fused[0], self.byte_embed.weight, self.out_bias)
+        return logits, l_seq[0], bufs_cat
+
+    @torch.no_grad()
+    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True):
         """Bit-exact O(1)-local + L/18 (2-level) or L/36 (3-level) KV-cached autoregressive generation."""
         b, t0, _ = out.shape
         mp, c2, c3 = self.macro_patch, self.coarse_chunk, self.level3_chunk
@@ -739,12 +795,129 @@ class PixelForCausalLM(PixelPreTrainedModel):
         else:
             u_cur = l_all.new_zeros((b, mp, 3, d))
 
+        hist_list = flat_b[0].tolist() if (speculative and b == 1) else None
         generated = []
-        for step_p in range(max_new_pixels):
+        step_p = 0
+        while step_p < max_new_pixels:
             p_idx = t0 + step_p
             slot_p = p_idx % mp
             pix_bytes = []
-            for ch in range(3):
+            start_ch = 0
+
+            rem_px = min(mp - slot_p, max_new_pixels - step_p)
+            if speculative and b == 1 and rem_px >= 2:
+                draft = self._suffix_draft(hist_list, 3 * rem_px - 1)
+                if len(draft) >= 2:
+                    logits_v, l_seq_v, bufs_cat = self._verify_macro_batch(
+                        draft, b_hist, loc_bufs, last_l, last_ng, u_cur, slot_p, mp
+                    )
+                    L = len(draft)
+                    n_acc = 0
+                    bonus = None
+                    for j in range(L):
+                        if temperature <= 1e-5:
+                            pred = int(logits_v[j].argmax(-1).item())
+                            if pred == draft[j]:
+                                n_acc += 1
+                            else:
+                                bonus = pred
+                                break
+                        else:
+                            scaled = logits_v[j] / temperature
+                            if top_k:
+                                thr = scaled.topk(min(top_k, 256)).values[-1]
+                                scaled = scaled.masked_fill(scaled < thr, float("-inf"))
+                            probs = torch.softmax(scaled, dim=-1)
+                            if torch.rand((), device=probs.device).item() < float(probs[draft[j]].item()):
+                                n_acc += 1
+                            else:
+                                probs_res = probs.clone()
+                                probs_res[draft[j]] = 0.0
+                                s = float(probs_res.sum().item())
+                                if s > 1e-8:
+                                    bonus = int(torch.multinomial(probs_res / s, 1).item())
+                                else:
+                                    bonus = draft[j]
+                                break
+                    if bonus is None:
+                        bonus = int(self._sample_byte(logits_v[L : L + 1], temperature, top_k).item())
+
+                    emitted = draft[:n_acc] + [bonus]
+                    hist_list.extend(emitted)
+                    for i_acc in range(n_acc):
+                        macro_l_accum.append(l_seq_v[i_acc : i_acc + 1, :])
+                    if n_acc > 0:
+                        for idx in range(len(loc_bufs)):
+                            loc_bufs[idx] = bufs_cat[idx][:, n_acc : n_acc + k_loc - 1, :]
+                        if self.use_hash_ngrams:
+                            mo = self.ngram_embed.max_order
+                            tail = hist_list[-(mo + 1) : -1]
+                            if len(tail) < mo:
+                                tail = [0] * (mo - len(tail)) + tail
+                            b_hist = torch.tensor([tail], dtype=torch.long, device=out.device)
+
+                    # Step once for bonus byte
+                    tok_2d = torch.tensor([[bonus]], dtype=torch.long, device=out.device)
+                    if self.use_hash_ngrams:
+                        b_hist = torch.cat([b_hist[:, 1:], tok_2d], dim=1)
+                        ng_new = self.ngram_embed.step(b_hist)
+                        x_b = self.byte_embed(tok_2d) + ng_new
+                        if self.out_ngram_skip:
+                            last_ng = ng_new[:, 0, :]
+                    else:
+                        x_b = self.byte_embed(tok_2d)
+                    for idx, blk in enumerate(self.local_blocks):
+                        x_b, loc_bufs[idx] = blk.step(x_b, loc_bufs[idx])
+                    last_l = self.local_norm(x_b)[:, 0, :]
+                    macro_l_accum.append(last_l)
+
+                    # Emit complete 3-byte pixels
+                    m = len(emitted)
+                    n_full = m // 3
+                    for px_i in range(n_full):
+                        px_t = torch.tensor([emitted[px_i * 3 : (px_i + 1) * 3]], dtype=out.dtype, device=out.device)
+                        generated.append(px_t)
+                    rem_b = m % 3
+                    if rem_b == 0:
+                        step_p += n_full
+                        p_idx = t0 + step_p - 1
+                        if len(macro_l_accum) == P:
+                            x_m = self.macro_in(torch.cat(macro_l_accum, dim=-1)).unsqueeze(1)
+                            macro_l_accum.clear()
+                            for idx, blk in enumerate(self.fine_blocks):
+                                x_m, fin_bufs[idx] = blk.step(x_m, fin_bufs[idx])
+                            last_f = self.fine_norm(x_m)[:, 0, :]
+                            fine_accum.append(last_f)
+                            if len(fine_accum) == c2:
+                                c2_new = self.chunk_down(torch.cat(fine_accum, dim=-1)).unsqueeze(1)
+                                fine_accum.clear()
+                                if c3 >= 2:
+                                    sub_l2 = len(m2_accum)
+                                    m2_out, mid_buf = self.mid_block.step(c2_new, mid_buf)
+                                    m2_cur = self.mid_norm(m2_out)
+                                    c2_fused = self.l2_fuse_norm(m2_cur + td3_chunk[:, sub_l2 : sub_l2 + 1, :] * self.l3_gate)
+                                    td_chunk = self.chunk_up(c2_fused).view(b, c2, h)
+                                    m2_accum.append(m2_cur[:, 0, :])
+                                    if len(m2_accum) == c3:
+                                        c3_new = self.l3_down(torch.cat(m2_accum, dim=-1)).unsqueeze(1)
+                                        m2_accum.clear()
+                                        c3_step, past_kvs = self._run_coarse(c3_new, past_kvs=past_kvs, kv_quant=kv_quant)
+                                        td3_chunk = self.l3_up(c3_step).view(b, c3, h)
+                                else:
+                                    c_step, past_kvs = self._run_coarse(c2_new, past_kvs=past_kvs, kv_quant=kv_quant)
+                                    td_chunk = self.chunk_up(c_step).view(b, c2, h)
+                            next_sub = ((p_idx + 1) // mp) % c2
+                            g_cur = self.norm(last_f + td_chunk[:, next_sub, :] * self.top_down_gate)
+                            u_cur = self.macro_out(g_cur).view(b, mp, 3, d)
+                        continue
+                    else:
+                        step_p += n_full
+                        p_idx = t0 + step_p
+                        slot_p = p_idx % mp
+                        pix_bytes = [torch.tensor([val], dtype=torch.long, device=out.device) for val in emitted[n_full * 3 :]]
+                        start_ch = rem_b
+
+            for ch in range(start_ch, 3):
                 u_ch = u_cur[:, slot_p : slot_p + 1, ch : ch + 1, :]
                 l_ch = last_l[:, None, None, :]
                 if self.zero_fuse:
@@ -777,8 +950,11 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     x_b, loc_bufs[idx] = blk.step(x_b, loc_bufs[idx])
                 last_l = self.local_norm(x_b)[:, 0, :]
                 macro_l_accum.append(last_l)
+                if hist_list is not None:
+                    hist_list.append(int(tok[0].item()))
 
             generated.append(torch.stack(pix_bytes, dim=-1).to(out.dtype))
+            step_p += 1
 
             if len(macro_l_accum) == P:
                 x_m = self.macro_in(torch.cat(macro_l_accum, dim=-1)).unsqueeze(1)
@@ -816,14 +992,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return torch.cat([out, torch.stack(generated, dim=1)], dim=1)
 
     @torch.no_grad()
-    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none"):
+    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True):
         self.eval()
         out = pixel_values.unsqueeze(0) if pixel_values.ndim == 2 else pixel_values.clone()
         b = out.size(0)
         max_ctx = self.config.max_position_embeddings
 
         if use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2 and out.size(1) >= 1:
-            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant)
+            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative)
 
         for _ in range(max_new_pixels):
             if self.architecture == "legacy":
