@@ -17,15 +17,30 @@ class RMSNorm(nn.Module):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
 
 
+_ROPE_CACHE = {}
+
+
 def apply_rope(x, theta=10000.0, offset=0):
-    """Apply 1D Rotary Position Embeddings to tensor of shape [B, H, T, D] with optional offset."""
+    """Apply 1D Rotary Position Embeddings to [B, H, T, D] with cached cos/sin tables."""
     _, _, seq_len, head_dim = x.shape
     half = head_dim // 2
-    freqs = 1.0 / (theta ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / half))
-    pos = torch.arange(offset, offset + seq_len, device=x.device, dtype=torch.float32)
-    angles = torch.outer(pos, freqs)
-    cos = angles.cos()[None, None].to(x.dtype)
-    sin = angles.sin()[None, None].to(x.dtype)
+    need = offset + seq_len
+    key = (head_dim, float(theta), str(x.device), x.dtype)
+    cached = _ROPE_CACHE.get(key)
+    if cached is None or cached[0].size(2) < need:
+        cap = max(need, 256 if cached is None else cached[0].size(2) * 2)
+        freqs = 1.0 / (theta ** (torch.arange(0, half, device=x.device, dtype=torch.float32) / half))
+        pos = torch.arange(0, cap, device=x.device, dtype=torch.float32)
+        angles = torch.outer(pos, freqs)
+        cos_t = angles.cos()[None, None].to(x.dtype)
+        sin_t = angles.sin()[None, None].to(x.dtype)
+        if len(_ROPE_CACHE) > 32:
+            _ROPE_CACHE.clear()
+        _ROPE_CACHE[key] = (cos_t, sin_t)
+    else:
+        cos_t, sin_t = cached
+    cos = cos_t[:, :, offset:need, :]
+    sin = sin_t[:, :, offset:need, :]
     x1, x2 = x[..., :half], x[..., half:]
     return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
 
@@ -150,12 +165,17 @@ class FusedLocalConvBlock(nn.Module):
         u, v = self.pw_gate(c).chunk(2, dim=-1)
         return x + self.pw_out(u * F.silu(v))
 
-    def step(self, x_new, buf):
-        win = torch.cat([buf, x_new], dim=1)
-        h = self.norm(win)
-        c = F.conv1d(h.transpose(1, 2), self.dw.weight, self.dw.bias, groups=h.size(-1)).transpose(1, 2)
+    def step(self, x_new, h_buf):
+        """O(1) incremental step using pre-normalized ring buffer `h_buf` ([B, k-1, D]).
+        Computes RMSNorm on 1 position instead of k and avoids grouped conv1d dispatch."""
+        h_new = self.norm(x_new)
+        h_win = torch.cat([h_buf, h_new], dim=1)
+        w = self.dw.weight[:, 0, :].transpose(0, 1).unsqueeze(0)  # [1, k, D]
+        c = (h_win * w).sum(dim=1, keepdim=True)
+        if self.dw.bias is not None:
+            c = c + self.dw.bias.view(1, 1, -1)
         u, v = self.pw_gate(c).chunk(2, dim=-1)
-        return x_new + self.pw_out(u * F.silu(v)), win[:, 1:, :]
+        return x_new + self.pw_out(u * F.silu(v)), h_win[:, 1:, :]
 
 
 class MacroConvBlock(nn.Module):
@@ -182,13 +202,17 @@ class MacroConvBlock(nn.Module):
         u, v = self.w12(self.n2(x)).chunk(2, dim=-1)
         return x + self.drop(self.w3(u * F.silu(v)))
 
-    def step(self, x_new, buf):
-        win = torch.cat([buf, x_new], dim=1)
-        h = self.n1(win)
-        c = F.conv1d(h.transpose(1, 2), self.dw.weight, self.dw.bias, groups=h.size(-1)).transpose(1, 2)
+    def step(self, x_new, h_buf):
+        """O(1) incremental step using pre-normalized ring buffer `h_buf` ([B, k-1, H])."""
+        h_new = self.n1(x_new)
+        h_win = torch.cat([h_buf, h_new], dim=1)
+        w = self.dw.weight[:, 0, :].transpose(0, 1).unsqueeze(0)  # [1, k, H]
+        c = (h_win * w).sum(dim=1, keepdim=True)
+        if self.dw.bias is not None:
+            c = c + self.dw.bias.view(1, 1, -1)
         x = x_new + self.drop(self.mix(F.silu(c)))
         u, v = self.w12(self.n2(x)).chunk(2, dim=-1)
-        return x + self.drop(self.w3(u * F.silu(v))), win[:, 1:, :]
+        return x + self.drop(self.w3(u * F.silu(v))), h_win[:, 1:, :]
 
 
 
@@ -200,6 +224,24 @@ def _quantize_kv_int8(t):
 
 
 def _dequantize_kv_int8(q, scale, dtype):
+    return q.to(dtype) * scale.to(dtype)
+
+
+def _quantize_kv_int4(t):
+    """Symmetric per-slot packed INT4 quantization (2 values/uint8, pure PyTorch, any GPU)."""
+    scale = (t.abs().amax(dim=-1, keepdim=True) / 7.0).clamp_min(1e-8).to(torch.float16)
+    q = (t / scale.to(t.dtype)).round().clamp(-7, 7).to(torch.int16) + 8  # [1..15]
+    q_hi = q[..., 0::2]
+    q_lo = q[..., 1::2]
+    packed = (q_hi * 16 + q_lo).to(torch.uint8)
+    return packed, scale
+
+
+def _dequantize_kv_int4(packed, scale, dtype):
+    p = packed.to(torch.int16)
+    q_hi = (p // 16) - 8
+    q_lo = p.remainder(16) - 8
+    q = torch.stack([q_hi, q_lo], dim=-1).reshape(*packed.shape[:-1], packed.size(-1) * 2)
     return q.to(dtype) * scale.to(dtype)
 
 
@@ -238,9 +280,11 @@ class HyperPixelBlock(nn.Module):
             k_new, v_new = self.wkv(h).chunk(2, dim=-1)
             k_new = apply_rope(k_new.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2), self.rope_theta, offset)
             v_new = v_new.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            if kv_quant == "int8":
-                kq_n, ks_n = _quantize_kv_int8(k_new)
-                vq_n, vs_n = _quantize_kv_int8(v_new)
+            if kv_quant in ("int8", "int4"):
+                qfn = _quantize_kv_int4 if kv_quant == "int4" else _quantize_kv_int8
+                dqfn = _dequantize_kv_int4 if kv_quant == "int4" else _dequantize_kv_int8
+                kq_n, ks_n = qfn(k_new)
+                vq_n, vs_n = qfn(v_new)
                 if past_kv is not None:
                     kq = torch.cat([past_kv[0], kq_n], dim=2)
                     ks = torch.cat([past_kv[1], ks_n], dim=2)
@@ -249,8 +293,8 @@ class HyperPixelBlock(nn.Module):
                 else:
                     kq, ks, vq, vs = kq_n, ks_n, vq_n, vs_n
                 out_kv = (kq, ks, vq, vs)
-                k = _dequantize_kv_int8(kq, ks, x.dtype)
-                v = _dequantize_kv_int8(vq, vs, x.dtype)
+                k = dqfn(kq, ks, x.dtype)
+                v = dqfn(vq, vs, x.dtype)
             else:
                 if past_kv is not None:
                     k = torch.cat([past_kv[0], k_new], dim=2)
@@ -259,9 +303,10 @@ class HyperPixelBlock(nn.Module):
                     k, v = k_new, v_new
                 out_kv = (k, v)
         else:
-            if kv_quant == "int8" and len(shared_kv) == 4:
-                k = _dequantize_kv_int8(shared_kv[0], shared_kv[1], x.dtype)
-                v = _dequantize_kv_int8(shared_kv[2], shared_kv[3], x.dtype)
+            if kv_quant in ("int8", "int4") and len(shared_kv) == 4:
+                dqfn = _dequantize_kv_int4 if kv_quant == "int4" else _dequantize_kv_int8
+                k = dqfn(shared_kv[0], shared_kv[1], x.dtype)
+                v = dqfn(shared_kv[2], shared_kv[3], x.dtype)
             else:
                 k, v = shared_kv
             out_kv = shared_kv
@@ -389,6 +434,19 @@ class PixelForCausalLM(PixelPreTrainedModel):
     def _fuse_hidden(self, u, l_prev, slot_indices, ng_prev=None):
         """u, l_prev[, ng_prev]: [B, N, 3, d], slot_indices: [N] in [0..macro_patch-1] -> [B, N, 3, d]."""
         if self.zero_fuse:
+            b, n, _, d = u.shape
+            mp = self.macro_patch
+            if n >= mp and n % mp == 0 and int(slot_indices[0]) == 1 % mp:
+                # Zero-copy broadcast path: rotate alpha once by 1 slot to match slot_all = arange(1, N+1) % mp
+                order = torch.arange(1, mp + 1, device=u.device) % mp
+                au = self.alpha_u[order].view(1, 1, mp, 3, d)
+                al = self.alpha_l[order].view(1, 1, mp, 3, d)
+                acc = (u.view(b, n // mp, mp, 3, d) * au + l_prev.view(b, n // mp, mp, 3, d) * al).view(b, n, 3, d)
+                if self.out_ngram_skip and ng_prev is not None:
+                    ang = self.alpha_ng[order].view(1, 1, mp, 3, d)
+                    ng_term = (ng_prev.view(b, n // mp, mp, 3, d) * ang).view(b, n, 3, d)
+                    acc = acc + (self.engram_out_gate(acc, ng_term) * ng_term if self.engram_gate else ng_term)
+                return self.fuse_norm(acc)
             au = self.alpha_u[slot_indices].unsqueeze(0)
             al = self.alpha_l[slot_indices].unsqueeze(0)
             acc = u * au + l_prev * al
@@ -591,62 +649,95 @@ class PixelForCausalLM(PixelPreTrainedModel):
         k_loc = self.local_blocks[0].kernel_size
         k_fin = self.fine_blocks[0].kernel_size if len(self.fine_blocks) > 0 else 1
 
-        # 1. Hierarchical Prefill on prompt bytes
+        # 1. Zero-Warmup Hierarchical Prefill (works for ANY prompt length t0 >= 1 pixel)
         flat_b = out.round().clamp(0, 255).long().reshape(b, 3 * t0)
         ng_all = self.ngram_embed(flat_b) if self.use_hash_ngrams else None
         x_loc = self.byte_embed(flat_b) + ng_all if ng_all is not None else self.byte_embed(flat_b)
-        b_hist = flat_b[:, -self.ngram_embed.max_order :].clone() if self.use_hash_ngrams else None
+        if self.use_hash_ngrams:
+            mo = self.ngram_embed.max_order
+            if flat_b.size(1) >= mo:
+                b_hist = flat_b[:, -mo:].clone()
+            else:
+                b_hist = torch.cat([flat_b.new_zeros((b, mo - flat_b.size(1))), flat_b], dim=1)
+        else:
+            b_hist = None
 
+        # Pre-normalized O(1) conv ring buffers (avoids re-normalizing k slots every byte)
         loc_bufs = []
         for blk in self.local_blocks:
-            pad_need = max(0, k_loc - 1 - x_loc.size(1))
-            buf = x_loc[:, -(k_loc - 1) :, :] if pad_need == 0 else torch.cat([x_loc.new_zeros((b, pad_need, d)), x_loc], dim=1)
+            h_loc = blk.norm(x_loc)
+            pad_need = max(0, k_loc - 1 - h_loc.size(1))
+            buf = h_loc[:, -(k_loc - 1) :, :] if pad_need == 0 else torch.cat([h_loc.new_zeros((b, pad_need, d)), h_loc], dim=1)
             loc_bufs.append(buf.clone())
             x_loc = blk(x_loc)
         l_all = self.local_norm(x_loc)
 
         m1 = t0 // mp
         m2 = m1 // c2
-        x_fin = self.macro_in(l_all[:, : m1 * P].reshape(b, m1, P * d))
-        fin_bufs = []
-        for blk in self.fine_blocks:
-            pad_need = max(0, k_fin - 1 - x_fin.size(1))
-            buf = x_fin[:, -(k_fin - 1) :, :] if pad_need == 0 else torch.cat([x_fin.new_zeros((b, pad_need, h)), x_fin], dim=1)
-            fin_bufs.append(buf.clone())
-            x_fin = blk(x_fin)
-        f_all = self.fine_norm(x_fin)
-
-        c2_in = self.chunk_down(f_all[:, : m2 * c2].reshape(b, m2, c2 * h))
-        if c3 >= 2:
-            k_mid = self.mid_block.kernel_size
-            pad_m = max(0, k_mid - 1 - c2_in.size(1))
-            mid_buf = c2_in[:, -(k_mid - 1) :, :].clone() if pad_m == 0 else torch.cat([c2_in.new_zeros((b, pad_m, h)), c2_in], dim=1)
-            m2_mid = self.mid_norm(self.mid_block(c2_in))
-            m3 = m2 // c3
-            c3_in = self.l3_down(m2_mid[:, : m3 * c3].reshape(b, m3, c3 * h))
-            c3_out, past_kvs = self._run_coarse(c3_in, kv_quant=kv_quant)
-            c3_prev = torch.cat([self.start_l3.expand(b, 1, -1), c3_out], dim=1)
-            td3_all = self.l3_up(c3_prev).view(b, c3_prev.size(1) * c3, h)
-            c2_out = self.l2_fuse_norm(m2_mid + td3_all[:, :m2] * self.l3_gate)
-            td3_chunk = self.l3_up(c3_out[:, -1:]).view(b, c3, h)
-            rem_l2 = m2 - m3 * c3
-            m2_accum = [m2_mid[:, m3 * c3 + i, :] for i in range(rem_l2)]
+        if m1 > 0:
+            x_fin = self.macro_in(l_all[:, : m1 * P].reshape(b, m1, P * d))
+            fin_bufs = []
+            for blk in self.fine_blocks:
+                h_fin = blk.n1(x_fin)
+                pad_need = max(0, k_fin - 1 - h_fin.size(1))
+                buf = h_fin[:, -(k_fin - 1) :, :] if pad_need == 0 else torch.cat([h_fin.new_zeros((b, pad_need, h)), h_fin], dim=1)
+                fin_bufs.append(buf.clone())
+                x_fin = blk(x_fin)
+            f_all = self.fine_norm(x_fin)
         else:
-            c2_out, past_kvs = self._run_coarse(c2_in, kv_quant=kv_quant)
-            mid_buf = td3_chunk = m2_accum = None
+            fin_bufs = [l_all.new_zeros((b, k_fin - 1, h)) for _ in self.fine_blocks]
+            f_all = None
+
+        if m2 > 0:
+            c2_in = self.chunk_down(f_all[:, : m2 * c2].reshape(b, m2, c2 * h))
+            if c3 >= 2:
+                k_mid = self.mid_block.kernel_size
+                h_mid = self.mid_block.n1(c2_in)
+                pad_m = max(0, k_mid - 1 - h_mid.size(1))
+                mid_buf = h_mid[:, -(k_mid - 1) :, :].clone() if pad_m == 0 else torch.cat([h_mid.new_zeros((b, pad_m, h)), h_mid], dim=1)
+                m2_mid = self.mid_norm(self.mid_block(c2_in))
+                m3 = m2 // c3
+                if m3 > 0:
+                    c3_in = self.l3_down(m2_mid[:, : m3 * c3].reshape(b, m3, c3 * h))
+                    c3_out, past_kvs = self._run_coarse(c3_in, kv_quant=kv_quant)
+                    c3_prev = torch.cat([self.start_l3.expand(b, 1, -1), c3_out], dim=1)
+                    td3_all = self.l3_up(c3_prev).view(b, c3_prev.size(1) * c3, h)
+                    td3_chunk = self.l3_up(c3_out[:, -1:]).view(b, c3, h)
+                else:
+                    past_kvs = None
+                    td3_chunk = self.l3_up(self.start_l3.expand(b, 1, -1)).view(b, c3, h)
+                    td3_all = td3_chunk
+                c2_out = self.l2_fuse_norm(m2_mid + td3_all[:, :m2] * self.l3_gate)
+                rem_l2 = m2 - m3 * c3
+                m2_accum = [m2_mid[:, m3 * c3 + i, :] for i in range(rem_l2)]
+            else:
+                c2_out, past_kvs = self._run_coarse(c2_in, kv_quant=kv_quant)
+                mid_buf = td3_chunk = m2_accum = None
+            td_chunk = self.chunk_up(c2_out[:, -1:]).view(b, c2, h)
+        else:
+            past_kvs = None
+            if c3 >= 2:
+                mid_buf = l_all.new_zeros((b, self.mid_block.kernel_size - 1, h))
+                td3_chunk = self.l3_up(self.start_l3.expand(b, 1, -1)).view(b, c3, h)
+                m2_accum = []
+            else:
+                mid_buf = td3_chunk = m2_accum = None
+            td_chunk = self.chunk_up(self.start_coarse.expand(b, 1, -1)).view(b, c2, h)
 
         rem_macros = m1 - m2 * c2
-        fine_accum = [f_all[:, m2 * c2 + i, :] for i in range(rem_macros)]
+        fine_accum = [f_all[:, m2 * c2 + i, :] for i in range(rem_macros)] if f_all is not None else []
         rem_bytes = 3 * t0 - m1 * P
         macro_l_accum = [l_all[:, m1 * P + i, :] for i in range(rem_bytes)]
 
         last_l = l_all[:, -1, :]
         last_ng = ng_all[:, -1, :] if self.out_ngram_skip else None
-        last_f = f_all[:, -1, :]
-        td_chunk = self.chunk_up(c2_out[:, -1:]).view(b, c2, h)
-        cur_sub = m1 % c2
-        g_cur = self.norm(last_f + td_chunk[:, cur_sub, :] * self.top_down_gate)
-        u_cur = self.macro_out(g_cur).view(b, mp, 3, d)
+        if f_all is not None:
+            last_f = f_all[:, -1, :]
+            cur_sub = m1 % c2
+            g_cur = self.norm(last_f + td_chunk[:, cur_sub, :] * self.top_down_gate)
+            u_cur = self.macro_out(g_cur).view(b, mp, 3, d)
+        else:
+            u_cur = l_all.new_zeros((b, mp, 3, d))
 
         generated = []
         for step_p in range(max_new_pixels):
@@ -731,24 +822,10 @@ class PixelForCausalLM(PixelPreTrainedModel):
         b = out.size(0)
         max_ctx = self.config.max_position_embeddings
 
-        can_cache = use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2
-        min_cached_pix = (
-            self.macro_patch * self.coarse_chunk * (self.level3_chunk if self.level3_chunk >= 2 else 1)
-            if can_cache
-            else 0
-        )
-        if can_cache and out.size(1) >= min_cached_pix:
+        if use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2 and out.size(1) >= 1:
             return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant)
 
-        # For short prompts (< min_cached_pix), warm up only until the first full
-        # coarse slot is reached, then hand off bit-exactly to _generate_photon_cached.
-        uncached_steps = (
-            min(max_new_pixels, max(0, min_cached_pix - out.size(1)))
-            if can_cache
-            else max_new_pixels
-        )
-
-        for _ in range(uncached_steps):
+        for _ in range(max_new_pixels):
             if self.architecture == "legacy":
                 scores = self(pixel_values=out[:, -max_ctx:]).logits[:, -1]
                 nxt = torch.stack(
@@ -770,10 +847,6 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     c_scores = self(pixel_values=ctx).logits[:, -2, c]
                     c_byte = self._sample_byte(c_scores, temperature, top_k)
                     out[:, -1, c] = c_byte.to(out.dtype)
-
-        rem = max_new_pixels - uncached_steps
-        if can_cache and rem > 0 and out.size(1) >= min_cached_pix:
-            return self._generate_photon_cached(out, rem, temperature, top_k, kv_quant=kv_quant)
         return out
 
     @torch.no_grad()

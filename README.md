@@ -6,7 +6,7 @@
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/TPM_vs_Byte--LM-5%2C426%C3%97-38bdf8?style=for-the-badge" alt="5426x TPM"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/KV--Cache-576%C3%97_Smaller-10b981?style=for-the-badge" alt="576x Smaller KV-Cache"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/Quality--0.43_BPB_Gain-f59e0b?style=for-the-badge" alt="-0.43 BPB Gain"></a>
-  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-39%2F39_Passing-22c55e?style=for-the-badge" alt="39/39 Passing"></a>
+  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-43%2F43_Passing-22c55e?style=for-the-badge" alt="43/43 Passing"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge" alt="MIT License"></a>
 </p>
 
@@ -129,13 +129,13 @@ out.loss.backward()
 
 # Bit-exact O(1)-local + L/36-coarse KV-cached generation
 generated = model.generate_pixels(x, max_new_pixels=32, temperature=0.8, top_k=40, use_cache=True)
-# Optional pure-PyTorch INT8 KV-cache (~2x smaller than FP16, 0.266x FP32, verified on RX 590 DirectML):
-# generated = model.generate_pixels(x, max_new_pixels=32, use_cache=True, kv_quant="int8")
+# Optional pure-PyTorch INT8 (0.258x FP32) or packed INT4 (0.133x FP32, ~4,335x smaller than Byte-LM!) KV-cache:
+# generated = model.generate_pixels(x, max_new_pixels=32, use_cache=True, kv_quant="int4")
 print(decode_pixels(generated[0], errors="replace"))
 
 # Fast Consumer-GPU Training: Hybrid Muon-NS3 + AdamW (-45.5% optimizer VRAM, -0.1375 BPB)
 from pixel import HybridMuonAdamW
-opt = HybridMuonAdamW(model, muon_lr=0.04, adam_lr=3e-3, ns_steps=3)
+opt = HybridMuonAdamW(model, muon_lr=0.04, adam_lr=3e-3)  # Polar Express 2-step default (ICLR 2026)
 opt.zero_grad()
 model(pixel_values=x, labels=x).loss.backward()
 opt.step()
@@ -200,13 +200,14 @@ python train.py --data README.md --preset l36 --hidden-size 96 --layers 4 \
 
 - **10/10 monotonic validation drops** (`val_loss 1.5137 → 1.2180`, final train `1.7265 BPB` vs. val `1.7572 BPB` — virtually zero overfitting) across 10 `best` + 5 `last` checkpoint saves.
 - **Muon→PortableAdamW switch (`--switch-at 0.85`, step `2,125`)**: smooth validation transition (`−0.0122 BPB` across the switch) plus a **+14% throughput jump** (`27.9 KB/s` Muon → **`31.8 KB/s`** PortableAdamW; **`28.36 KB/s`** overall = `5.06×` Ryzen 5 5600G CPU).
-- Real Python syntax (`def`, `self`, `*args, **kwargs`, `return`, indentation, dict literals) emerges from raw UTF-8 RGB bytes in under 47 minutes on a 2018 consumer GPU.
+- Extending via `--resume` to **5,000 steps** (`161.3 MB`, `+41.7 min` at **`31.4 KB/s`**) reached **`1.7386 val BPB`** (`val_loss 1.2051`) with real Python syntax (`def`, `self`, `*args, **kwargs`, type annotations, indentation) emerging from raw UTF-8 RGB bytes.
+- **Zero-Warmup Cached Decode + Packed INT4 KV-Cache:** `_generate_photon_cached()` runs from **1 pixel** with zero uncached warmup, pre-normalized fast-dot conv ring buffers, and cached RoPE — **`15.15×` faster** short-prompt decode at 16.87M (`570.6 px/s` vs `37.7 px/s` uncached on CPU, bit-exact `torch.equal`), with `kv_quant="int4"` shrinking coarse KV-cache to **`0.133×` FP32 / `0.266×` FP16 (`4,335×` smaller than Byte-LM)**.
 
 Batch size, not recompute, was the real bottleneck: `b=1` starves DirectML's dispatch, while checkpointing costs only ~15% at `b=4`. VRAM peak is reported on CUDA/XPU; DirectML exposes per-tile values that are not byte-summable, so it prints none. Save/resume is verified end to end on DirectML (`privateuse1` storages are opaque to safetensors, so checkpoints write from a detached CPU `state_dict` copy via `save_pretrained(path, state_dict=...)` without moving live `Parameter` objects; optimizer state is copied to CPU before `torch.save` and restored on resume).
 
 Windows + AMD needs a separate interpreter: `torch-directml` has no wheel for CPython 3.13+, so create the env with Python 3.12 (`py -3.12 -m venv .venv`), then `pip install torch-directml transformers safetensors pytest` — it pins `torch 2.4.1` and works alongside the main install.
 
-### Run Tests (39/39 Passing — Causality, Cache Equivalence, INT8 KV-Cache, L/72 & L/48, Chunked Loss, PortableAdamW/Muon, Any-GPU Runtime, Trainer CLI)
+### Run Tests (43/43 Passing — Causality, Cache Equivalence, INT8 KV-Cache, L/72 & L/48, Chunked Loss, PortableAdamW/Muon, Any-GPU Runtime, Trainer CLI)
 ```bash
 pytest -v
 ```

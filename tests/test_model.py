@@ -414,3 +414,69 @@ def test_short_prompt_cached_handoff_bit_exact_l72():
     # Also verify INT8 KV-cache runs cleanly on short prompts via handoff
     cached_int8 = model.generate_pixels(short_prompt, max_new_pixels=30, temperature=0.0, use_cache=True, kv_quant="int8")
     assert cached_int8.shape == ref.shape
+
+
+def test_polar_express_2step_and_cautious_wd_zero_lerp(monkeypatch):
+    from pixel import HybridMuonAdamW, zeropower_via_polar_express
+
+    torch.manual_seed(0)
+    g = torch.randn(32, 64)
+    q = zeropower_via_polar_express(g, steps=2)
+    assert q.shape == g.shape and torch.isfinite(q).all()
+    sv2 = torch.linalg.svdvals(q)
+    sv5 = torch.linalg.svdvals(zeropower_via_polar_express(g, steps=5))
+    assert float(sv2.min()) > 0.1 and float(sv2.max()) < 2.2
+    assert float(sv5.min()) > 0.7 and float(sv5.max()) < 1.25
+
+    def _forbid(*_a, **_kw):
+        raise AssertionError("lerp must not be called in PortableAdamW / Polar Express Muon")
+
+    monkeypatch.setattr(torch.Tensor, "lerp_", _forbid)
+    monkeypatch.setattr(torch.Tensor, "lerp", _forbid)
+    monkeypatch.setattr(torch, "lerp", _forbid)
+
+    cfg = PixelConfig(hidden_size=48, num_hidden_layers=2, num_attention_heads=4, max_position_embeddings=64)
+    m = PixelForCausalLM(cfg)
+    opt = HybridMuonAdamW(m, muon_lr=0.04, adam_lr=3e-3, polar_express=True, ns_steps=2, cautious_wd=True)
+    x = torch.randint(0, 256, (2, 18, 3), dtype=torch.float32)
+    m(pixel_values=x, labels=x).loss.backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+
+def test_zero_warmup_cached_decode_all_boundaries(monkeypatch):
+    from pixel import preset_config
+
+    for preset in ("l72", "l36", "l18"):
+        torch.manual_seed(42)
+        cfg = preset_config(preset, hidden_size=48, num_hidden_layers=4, num_attention_heads=4, max_position_embeddings=96)
+        m = PixelForCausalLM(cfg).eval()
+        for t0 in (1, 2, 3, 5, 12, 23, 24):
+            x = torch.randint(32, 126, (1, t0, 3), dtype=torch.float32)
+            ref = m.generate_pixels(x, max_new_pixels=26, temperature=0.0, use_cache=False)
+            monkeypatch.setattr(m, "_forward_hyperpixel", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("uncached forward called")))
+            got = m.generate_pixels(x, max_new_pixels=26, temperature=0.0, use_cache=True, kv_quant="none")
+            monkeypatch.undo()
+            assert torch.equal(ref, got), f"zero-warmup mismatch preset={preset} t0={t0}"
+
+
+def test_int4_kv_cache_quantization_l72():
+    from pixel import preset_config
+
+    torch.manual_seed(7)
+    cfg = preset_config("l72", hidden_size=96, num_hidden_layers=4, num_attention_heads=4, max_position_embeddings=128)
+    m = PixelForCausalLM(cfg).eval()
+    c3 = torch.randn(1, 16, 96)
+    out_fp32, kvs_fp32 = m._run_coarse(c3, kv_quant="none")
+    out_int4, kvs_int4 = m._run_coarse(c3, kv_quant="int4")
+
+    kv0 = kvs_int4[0]
+    assert len(kv0) == 4 and kv0[0].dtype == torch.uint8 and kv0[1].dtype == torch.float16
+    b_fp32 = sum(t.numel() * t.element_size() for t in kvs_fp32[0])
+    b_int4 = sum(t.numel() * t.element_size() for t in kv0)
+    assert b_int4 < b_fp32 * 0.20, f"expected INT4 KV < 0.20x FP32, got {b_int4}/{b_fp32}"
+    assert float((out_fp32 - out_int4).detach().abs().max()) < 0.35
+
+    prompt = torch.randint(32, 126, (1, 5, 3), dtype=torch.float32)
+    gen = m.generate_pixels(prompt, max_new_pixels=24, temperature=0.0, use_cache=True, kv_quant="int4")
+    assert gen.shape == (1, 29, 3)

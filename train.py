@@ -84,6 +84,7 @@ def parse_args(argv=None):
     o.add_argument("--lr-muon", type=float, default=0.04)
     o.add_argument("--lr-adam", type=float, default=3e-3)
     o.add_argument("--weight-decay", type=float, default=0.01)
+    o.add_argument("--cautious-wd", action="store_true", help="Use ICLR 2026 Cautious Weight Decay (arXiv:2510.12402)")
     o.add_argument("--grad-clip", type=float, default=1.0, help="0 disables clipping")
     o.add_argument("--warmup-frac", type=float, default=0.03, help="fraction of steps for LR warmup")
     o.add_argument("--min-lr-frac", type=float, default=0.05, help="cosine floor as a fraction of peak LR")
@@ -231,13 +232,17 @@ def build_config(args):
     return cfg, ctx
 
 
-def lr_scale(step, total, warmup_frac, min_frac):
+def lr_scale(step, total, warmup_frac, min_frac, resume_step=0, resume_warmup=0):
     warmup = max(1, int(total * warmup_frac))
     if step < warmup:
         return (step + 1) / warmup
     progress = (step - warmup) / max(1, total - warmup)
     cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
-    return min_frac + (1.0 - min_frac) * cosine
+    target = min_frac + (1.0 - min_frac) * cosine
+    if resume_warmup > 0 and resume_step <= step < resume_step + resume_warmup:
+        alpha = (step - resume_step + 1) / resume_warmup
+        return min_frac + (target - min_frac) * alpha
+    return target
 
 
 def vram_mb(backend):
@@ -386,6 +391,7 @@ def main(argv=None):
         muon_lr=args.lr_muon,
         adam_lr=args.lr_adam,
         weight_decay=args.weight_decay,
+        cautious_wd=args.cautious_wd,
     )
 
     start_step, best_val = 0, float("inf")
@@ -425,7 +431,8 @@ def main(argv=None):
     reset_peak_vram(backend)
 
     for step in range(start_step, args.steps):
-        opt.set_lr_scale(lr_scale(step, args.steps, args.warmup_frac, args.min_lr_frac))
+        resume_warmup = min(100, max(1, (args.steps - start_step) // 20)) if start_step > 0 else 0
+        opt.set_lr_scale(lr_scale(step, args.steps, args.warmup_frac, args.min_lr_frac, resume_step=start_step, resume_warmup=resume_warmup))
         if switch_step is not None and step == switch_step:
             opt.switch_to_adamw()
             print(f"[train] step {step}: switched all params to AdamW (river-valley refinement)")

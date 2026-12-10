@@ -195,3 +195,11 @@ def test_save_checkpoint_preserves_parameter_identity_and_optimizer_updates(tmp_
     opt.zero_grad(set_to_none=True)
     max_delta = max(float((p.detach() - snap[k]).abs().max()) for k, p in model.named_parameters())
     assert max_delta > 0.0, "model weights froze after save_checkpoint"
+
+
+def test_lr_schedule_resume_rewarmup():
+    s0 = train.lr_scale(2500, 5000, warmup_frac=0.05, min_frac=0.05, resume_step=2500, resume_warmup=100)
+    s50 = train.lr_scale(2550, 5000, warmup_frac=0.05, min_frac=0.05, resume_step=2500, resume_warmup=100)
+    s100 = train.lr_scale(2600, 5000, warmup_frac=0.05, min_frac=0.05, resume_step=2500, resume_warmup=100)
+    assert s0 < 0.06
+    assert s0 < s50 < s100
