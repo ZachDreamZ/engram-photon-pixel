@@ -731,16 +731,24 @@ class PixelForCausalLM(PixelPreTrainedModel):
         b = out.size(0)
         max_ctx = self.config.max_position_embeddings
 
-        min_cached_pix = self.macro_patch * self.coarse_chunk * self.level3_chunk if self.architecture == "hyperpixel" else 0
-        if (
-            use_cache
-            and self.architecture == "hyperpixel"
-            and self.coarse_chunk >= 2
-            and out.size(1) >= min_cached_pix
-        ):
+        can_cache = use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2
+        min_cached_pix = (
+            self.macro_patch * self.coarse_chunk * (self.level3_chunk if self.level3_chunk >= 2 else 1)
+            if can_cache
+            else 0
+        )
+        if can_cache and out.size(1) >= min_cached_pix:
             return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant)
 
-        for _ in range(max_new_pixels):
+        # For short prompts (< min_cached_pix), warm up only until the first full
+        # coarse slot is reached, then hand off bit-exactly to _generate_photon_cached.
+        uncached_steps = (
+            min(max_new_pixels, max(0, min_cached_pix - out.size(1)))
+            if can_cache
+            else max_new_pixels
+        )
+
+        for _ in range(uncached_steps):
             if self.architecture == "legacy":
                 scores = self(pixel_values=out[:, -max_ctx:]).logits[:, -1]
                 nxt = torch.stack(
@@ -762,6 +770,10 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     c_scores = self(pixel_values=ctx).logits[:, -2, c]
                     c_byte = self._sample_byte(c_scores, temperature, top_k)
                     out[:, -1, c] = c_byte.to(out.dtype)
+
+        rem = max_new_pixels - uncached_steps
+        if can_cache and rem > 0 and out.size(1) >= min_cached_pix:
+            return self._generate_photon_cached(out, rem, temperature, top_k, kv_quant=kv_quant)
         return out
 
     @torch.no_grad()

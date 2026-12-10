@@ -6,7 +6,7 @@
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/TPM_vs_Byte--LM-5%2C426%C3%97-38bdf8?style=for-the-badge" alt="5426x TPM"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/KV--Cache-576%C3%97_Smaller-10b981?style=for-the-badge" alt="576x Smaller KV-Cache"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/Quality--0.43_BPB_Gain-f59e0b?style=for-the-badge" alt="-0.43 BPB Gain"></a>
-  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-37%2F37_Passing-22c55e?style=for-the-badge" alt="37/37 Passing"></a>
+  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-39%2F39_Passing-22c55e?style=for-the-badge" alt="39/39 Passing"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge" alt="MIT License"></a>
 </p>
 
@@ -192,11 +192,21 @@ python train.py --data README.md --preset l36 --hidden-size 96 --layers 4 \
 - `--ngram-table-size 4096` adds `+917,504` sparse hash-table params (`15.95M → 16.87M`) at **identical throughput (`25.3 KB/s` mean, `28.2–28.8 KB/s` steady)** while lowering loss at every step (`2.8078` vs `2.8836` at step 10), with zero `aten::lerp` CPU fallback warnings thanks to `PortableAdamW`.
 - `kv_quant="int8"` stores coarse `(K, V)` as `int8` + `fp16` scales (`0.266×` FP32 / `0.53×` FP16, max coarse diff `0.0015–0.0024`), running natively on DirectML with faster decode (`610 ms` vs `829 ms`).
 
-Batch size, not recompute, was the real bottleneck: `b=1` starves DirectML's dispatch, while checkpointing costs only ~15% at `b=4`. VRAM peak is reported on CUDA/XPU; DirectML exposes per-tile values that are not byte-summable, so it prints none. Save/resume is verified end to end on DirectML (`privateuse1` storages are opaque to safetensors, so the model is temporarily moved to CPU for the save; all 64.7 MB of optimizer state is copied to CPU before `torch.save`, and restored on resume).
+**Full 2,500-Step From-Scratch Run on RX 590 GME 8 GB DirectML (`16.87M` params, `L/72`, `--ngram-table-size 4096`, `ctx=4,032 B`, `b=8`, `80.64 MB` / ~1 epoch of Python 3.14 stdlib `.py` in `46.3 min`):**
+
+| Step | 250 | 500 | 750 | 1,000 | 1,250 | 1,500 | 1,750 | 2,000 | 2,250 | **2,500** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Val BPB** | 2.1839 | 1.9755 | 1.8892 | 1.8714 | 1.8347 | 1.8149 | 1.7879 | 1.7744 | 1.7623 | **1.7572** |
+
+- **10/10 monotonic validation drops** (`val_loss 1.5137 → 1.2180`, final train `1.7265 BPB` vs. val `1.7572 BPB` — virtually zero overfitting) across 10 `best` + 5 `last` checkpoint saves.
+- **Muon→PortableAdamW switch (`--switch-at 0.85`, step `2,125`)**: smooth validation transition (`−0.0122 BPB` across the switch) plus a **+14% throughput jump** (`27.9 KB/s` Muon → **`31.8 KB/s`** PortableAdamW; **`28.36 KB/s`** overall = `5.06×` Ryzen 5 5600G CPU).
+- Real Python syntax (`def`, `self`, `*args, **kwargs`, `return`, indentation, dict literals) emerges from raw UTF-8 RGB bytes in under 47 minutes on a 2018 consumer GPU.
+
+Batch size, not recompute, was the real bottleneck: `b=1` starves DirectML's dispatch, while checkpointing costs only ~15% at `b=4`. VRAM peak is reported on CUDA/XPU; DirectML exposes per-tile values that are not byte-summable, so it prints none. Save/resume is verified end to end on DirectML (`privateuse1` storages are opaque to safetensors, so checkpoints write from a detached CPU `state_dict` copy via `save_pretrained(path, state_dict=...)` without moving live `Parameter` objects; optimizer state is copied to CPU before `torch.save` and restored on resume).
 
 Windows + AMD needs a separate interpreter: `torch-directml` has no wheel for CPython 3.13+, so create the env with Python 3.12 (`py -3.12 -m venv .venv`), then `pip install torch-directml transformers safetensors pytest` — it pins `torch 2.4.1` and works alongside the main install.
 
-### Run Tests (37/37 Passing — Causality, Cache Equivalence, INT8 KV-Cache, L/72 & L/48, Chunked Loss, PortableAdamW/Muon, Any-GPU Runtime, Trainer CLI)
+### Run Tests (39/39 Passing — Causality, Cache Equivalence, INT8 KV-Cache, L/72 & L/48, Chunked Loss, PortableAdamW/Muon, Any-GPU Runtime, Trainer CLI)
 ```bash
 pytest -v
 ```

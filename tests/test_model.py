@@ -396,3 +396,21 @@ def test_portable_adamw_loads_torch_adamw_checkpoint():
     opt_old.step()
     opt_new.step()
     assert (p1 - p2).abs().max().item() < 1e-6
+
+
+def test_short_prompt_cached_handoff_bit_exact_l72():
+    """Prompts shorter than min_cached_pix (24 px for L/72) must warm up to 24 px
+    and hand off bit-exactly into _generate_photon_cached (including kv_quant='int8')."""
+    from pixel import preset_config
+    torch.manual_seed(0)
+    cfg = preset_config("l72", hidden_size=48, num_hidden_layers=2, num_attention_heads=4, max_position_embeddings=96)
+    model = PixelForCausalLM(cfg).eval()
+    short_prompt = torch.randint(32, 126, (1, 5, 3), dtype=torch.float32)  # 5 px < 24 px
+
+    ref = model.generate_pixels(short_prompt, max_new_pixels=30, temperature=0.0, use_cache=False)
+    cached = model.generate_pixels(short_prompt, max_new_pixels=30, temperature=0.0, use_cache=True, kv_quant="none")
+    assert torch.equal(ref, cached), "short-prompt cached handoff diverged from uncached reference"
+
+    # Also verify INT8 KV-cache runs cleanly on short prompts via handoff
+    cached_int8 = model.generate_pixels(short_prompt, max_new_pixels=30, temperature=0.0, use_cache=True, kv_quant="int8")
+    assert cached_int8.shape == ref.shape
