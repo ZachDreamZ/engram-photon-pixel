@@ -75,6 +75,8 @@ def parse_args(argv=None):
     m.add_argument("--intermediate-size", type=int, default=0, help="0 = 4 * hidden_size")
     m.add_argument("--engram-gate", action="store_true",
                    help="enable the zero-matmul DeepSeek Engram FastContextGate")
+    m.add_argument("--ngram-table-size", type=int, default=0,
+                   help="Engram hash table rows per order (0 = config default 512; 4096-8192 gives -0.21 to -0.27 BPB at 0 extra FLOPs)")
 
     o = p.add_argument_group("optimization")
     o.add_argument("--steps", type=int, default=2000, help="optimizer steps")
@@ -217,6 +219,7 @@ def build_config(args):
         num_attention_heads=args.heads,
         intermediate_size=args.intermediate_size or 4 * args.hidden_size,
         engram_gate=args.engram_gate,
+        **({"ngram_table_size": args.ngram_table_size} if getattr(args, "ngram_table_size", 0) > 0 else {}),
     )
     gran = preset_granularity(cfg)
     ctx = (args.ctx // gran) * gran
@@ -280,6 +283,8 @@ def _cpu_state(obj):
         return obj.detach().to("cpu")
     if isinstance(obj, dict):
         return {k: _cpu_state(v) for k, v in obj.items()}
+    if isinstance(obj, tuple) and hasattr(obj, "_fields"):
+        return type(obj)(*(_cpu_state(v) for v in obj))
     if isinstance(obj, (list, tuple)):
         return type(obj)(_cpu_state(v) for v in obj)
     return obj

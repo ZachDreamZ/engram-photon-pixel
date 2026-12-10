@@ -301,3 +301,72 @@ def test_any_gpu_runtime_helpers():
     with torch.no_grad():
         q_out = q_model(pixel_values=x)
     assert q_out.logits.shape == (1, 12, 3, 256)
+
+
+def test_portable_adamw_exact_equivalence_and_zero_lerp(monkeypatch):
+    """Verify PortableAdamW matches torch.optim.AdamW (<1e-6) without ever calling aten::lerp."""
+    from pixel import PortableAdamW
+
+    torch.manual_seed(0)
+    w_ref = torch.randn(32, 32, requires_grad=True)
+    w_port = w_ref.detach().clone().requires_grad_(True)
+    b_ref = torch.randn(32, requires_grad=True)
+    b_port = b_ref.detach().clone().requires_grad_(True)
+
+    opt_ref = torch.optim.AdamW([w_ref, b_ref], lr=3e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+    opt_port = PortableAdamW([w_port, b_port], lr=3e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+
+    for step in range(10):
+        g_w = torch.randn(32, 32)
+        g_b = torch.randn(32)
+        w_ref.grad, b_ref.grad = g_w.clone(), g_b.clone()
+        opt_ref.step()
+
+        # Assert PortableAdamW never calls lerp_ or lerp (DirectML CPU fallback trigger)
+        def _forbid(*args, **kwargs):
+            raise AssertionError("PortableAdamW must not call aten::lerp!")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, "lerp_", _forbid)
+            mp.setattr(torch.Tensor, "lerp", _forbid)
+            w_port.grad, b_port.grad = g_w.clone(), g_b.clone()
+            opt_port.step()
+
+    assert (w_ref - w_port).abs().max().item() < 1e-6
+    assert (b_ref - b_port).abs().max().item() < 1e-6
+
+
+def test_int8_kv_cache_quantization_l72():
+    """Verify pure-PyTorch INT8 KV-cache stores int8+fp16 scales, halves FP16 KV memory, and stays accurate."""
+    from pixel import preset_config
+
+    torch.manual_seed(23)
+    cfg = preset_config(
+        "l72",
+        hidden_size=96,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        intermediate_size=128,
+        max_position_embeddings=64,
+    )
+    model = PixelForCausalLM(cfg).eval()
+
+    # Check coarse block produces int8 + fp16 scale KV tensors and accurate attention output
+    c_in = torch.randn(1, 16, 96)
+    with torch.no_grad():
+        out_fp, kvs_fp = model._run_coarse(c_in, kv_quant="none")
+        out_q, kvs_q = model._run_coarse(c_in, kv_quant="int8")
+
+    kv0 = kvs_q[0]
+    assert len(kv0) == 4
+    assert kv0[0].dtype == torch.int8 and kv0[2].dtype == torch.int8
+    assert kv0[1].dtype == torch.float16 and kv0[3].dtype == torch.float16
+    fp16_bytes = sum(t.numel() * 2 for t in kvs_fp[0])
+    int8_bytes = sum(t.numel() * t.element_size() for t in kv0)
+    assert int8_bytes < fp16_bytes * 0.65
+    assert (out_fp - out_q).abs().max().item() < 0.05
+
+    # End-to-end cached generation with kv_quant="int8"
+    prefix = torch.randint(32, 126, (1, 30, 3)).float()
+    gen_q = model.generate_pixels(prefix, max_new_pixels=12, temperature=0.0, top_k=0, use_cache=True, kv_quant="int8")
+    assert gen_q.shape == (1, 42, 3)

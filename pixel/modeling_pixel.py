@@ -191,6 +191,18 @@ class MacroConvBlock(nn.Module):
         return x + self.drop(self.w3(u * F.silu(v))), win[:, 1:, :]
 
 
+
+def _quantize_kv_int8(t):
+    """Symmetric per-slot INT8 quantization for KV-cache (pure PyTorch, any GPU)."""
+    scale = (t.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(1e-8).to(torch.float16)
+    q = (t / scale.to(t.dtype)).round().clamp(-127, 127).to(torch.int8)
+    return q, scale
+
+
+def _dequantize_kv_int8(q, scale, dtype):
+    return q.to(dtype) * scale.to(dtype)
+
+
 class HyperPixelBlock(nn.Module):
     """Causal Transformer block with RMSNorm, RoPE, GQA/MQA, Fused SDPA, SwiGLU, and optional Cross-Layer KV Sharing."""
 
@@ -216,22 +228,42 @@ class HyperPixelBlock(nn.Module):
         self.w12 = nn.Linear(h, 2 * config.intermediate_size, bias=False)
         self.w3 = nn.Linear(config.intermediate_size, h, bias=False)
 
-    def forward(self, x, shared_kv=None, past_kv=None):
+    def forward(self, x, shared_kv=None, past_kv=None, kv_quant="none"):
         b, t, c = x.shape
         h = self.n1(x)
         offset = 0 if past_kv is None else past_kv[0].size(2)
         q = apply_rope(self.wq(h).view(b, t, self.num_heads, self.head_dim).transpose(1, 2), self.rope_theta, offset)
 
         if self.produce_kv:
-            k, v = self.wkv(h).chunk(2, dim=-1)
-            k = apply_rope(k.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2), self.rope_theta, offset)
-            v = v.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            if past_kv is not None:
-                k = torch.cat([past_kv[0], k], dim=2)
-                v = torch.cat([past_kv[1], v], dim=2)
-            out_kv = (k, v)
+            k_new, v_new = self.wkv(h).chunk(2, dim=-1)
+            k_new = apply_rope(k_new.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2), self.rope_theta, offset)
+            v_new = v_new.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            if kv_quant == "int8":
+                kq_n, ks_n = _quantize_kv_int8(k_new)
+                vq_n, vs_n = _quantize_kv_int8(v_new)
+                if past_kv is not None:
+                    kq = torch.cat([past_kv[0], kq_n], dim=2)
+                    ks = torch.cat([past_kv[1], ks_n], dim=2)
+                    vq = torch.cat([past_kv[2], vq_n], dim=2)
+                    vs = torch.cat([past_kv[3], vs_n], dim=2)
+                else:
+                    kq, ks, vq, vs = kq_n, ks_n, vq_n, vs_n
+                out_kv = (kq, ks, vq, vs)
+                k = _dequantize_kv_int8(kq, ks, x.dtype)
+                v = _dequantize_kv_int8(vq, vs, x.dtype)
+            else:
+                if past_kv is not None:
+                    k = torch.cat([past_kv[0], k_new], dim=2)
+                    v = torch.cat([past_kv[1], v_new], dim=2)
+                else:
+                    k, v = k_new, v_new
+                out_kv = (k, v)
         else:
-            k, v = shared_kv
+            if kv_quant == "int8" and len(shared_kv) == 4:
+                k = _dequantize_kv_int8(shared_kv[0], shared_kv[1], x.dtype)
+                v = _dequantize_kv_int8(shared_kv[2], shared_kv[3], x.dtype)
+            else:
+                k, v = shared_kv
             out_kv = shared_kv
 
         if self.num_kv_groups > 1:
@@ -354,10 +386,6 @@ class PixelForCausalLM(PixelPreTrainedModel):
 
         self.post_init()
 
-    def _set_gradient_checkpointing(self, module, value=False):
-        if isinstance(module, PixelForCausalLM):
-            module.gradient_checkpointing = value
-
     def _fuse_hidden(self, u, l_prev, slot_indices, ng_prev=None):
         """u, l_prev[, ng_prev]: [B, N, 3, d], slot_indices: [N] in [0..macro_patch-1] -> [B, N, 3, d]."""
         if self.zero_fuse:
@@ -398,7 +426,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 loss_acc = loss_acc + _chunk_fn(h_c, self.byte_embed.weight, self.out_bias, t_c)
         return loss_acc / total_n
 
-    def _run_coarse(self, c, past_kvs=None):
+    def _run_coarse(self, c, past_kvs=None, kv_quant="none"):
         shared_kv = None
         new_kvs = [] if (past_kvs is not None or not self.training) else None
         for idx, blk in enumerate(self.coarse_blocks):
@@ -409,7 +437,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 else:
                     c, shared_kv = checkpoint(blk, c, shared_kv, use_reentrant=False)
             else:
-                c, shared_kv = blk(c, shared_kv=shared_kv, past_kv=p_kv)
+                c, shared_kv = blk(c, shared_kv=shared_kv, past_kv=p_kv, kv_quant=kv_quant)
             if new_kvs is not None:
                 new_kvs.append(shared_kv if blk.produce_kv else None)
         return self.coarse_norm(c), new_kvs
@@ -554,7 +582,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return torch.multinomial(torch.softmax(scaled, dim=-1), 1).squeeze(-1)
 
     @torch.no_grad()
-    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k):
+    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none"):
         """Bit-exact O(1)-local + L/18 (2-level) or L/36 (3-level) KV-cached autoregressive generation."""
         b, t0, _ = out.shape
         mp, c2, c3 = self.macro_patch, self.coarse_chunk, self.level3_chunk
@@ -596,7 +624,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             m2_mid = self.mid_norm(self.mid_block(c2_in))
             m3 = m2 // c3
             c3_in = self.l3_down(m2_mid[:, : m3 * c3].reshape(b, m3, c3 * h))
-            c3_out, past_kvs = self._run_coarse(c3_in)
+            c3_out, past_kvs = self._run_coarse(c3_in, kv_quant=kv_quant)
             c3_prev = torch.cat([self.start_l3.expand(b, 1, -1), c3_out], dim=1)
             td3_all = self.l3_up(c3_prev).view(b, c3_prev.size(1) * c3, h)
             c2_out = self.l2_fuse_norm(m2_mid + td3_all[:, :m2] * self.l3_gate)
@@ -604,7 +632,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             rem_l2 = m2 - m3 * c3
             m2_accum = [m2_mid[:, m3 * c3 + i, :] for i in range(rem_l2)]
         else:
-            c2_out, past_kvs = self._run_coarse(c2_in)
+            c2_out, past_kvs = self._run_coarse(c2_in, kv_quant=kv_quant)
             mid_buf = td3_chunk = m2_accum = None
 
         rem_macros = m1 - m2 * c2
@@ -631,7 +659,11 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 if self.zero_fuse:
                     acc = u_ch * self.alpha_u[slot_p, ch] + l_ch * self.alpha_l[slot_p, ch]
                     if self.out_ngram_skip:
-                        acc = acc + last_ng[:, None, None, :] * self.alpha_ng[slot_p, ch]
+                        ng_term = last_ng[:, None, None, :] * self.alpha_ng[slot_p, ch]
+                        if self.engram_gate:
+                            acc = acc + self.engram_out_gate(acc, ng_term) * ng_term
+                        else:
+                            acc = acc + ng_term
                     fused = self.fuse_norm(acc)
                 else:
                     gate = torch.sigmoid(self.fuse_gate(torch.cat([u_ch, l_ch], dim=-1)))
@@ -678,10 +710,10 @@ class PixelForCausalLM(PixelPreTrainedModel):
                         if len(m2_accum) == c3:
                             c3_new = self.l3_down(torch.cat(m2_accum, dim=-1)).unsqueeze(1)
                             m2_accum.clear()
-                            c3_step, past_kvs = self._run_coarse(c3_new, past_kvs=past_kvs)
+                            c3_step, past_kvs = self._run_coarse(c3_new, past_kvs=past_kvs, kv_quant=kv_quant)
                             td3_chunk = self.l3_up(c3_step).view(b, c3, h)
                     else:
-                        c_step, past_kvs = self._run_coarse(c2_new, past_kvs=past_kvs)
+                        c_step, past_kvs = self._run_coarse(c2_new, past_kvs=past_kvs, kv_quant=kv_quant)
                         td_chunk = self.chunk_up(c_step).view(b, c2, h)
 
                 next_sub = ((p_idx + 1) // mp) % c2
@@ -693,7 +725,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return torch.cat([out, torch.stack(generated, dim=1)], dim=1)
 
     @torch.no_grad()
-    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True):
+    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none"):
         self.eval()
         out = pixel_values.unsqueeze(0) if pixel_values.ndim == 2 else pixel_values.clone()
         b = out.size(0)
@@ -706,7 +738,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             and self.coarse_chunk >= 2
             and out.size(1) >= min_cached_pix
         ):
-            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k)
+            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant)
 
         for _ in range(max_new_pixels):
             if self.architecture == "legacy":
@@ -733,8 +765,8 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return out
 
     @torch.no_grad()
-    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40):
+    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none"):
         from .encoding import encode_text, decode_pixels
 
         prefix = encode_text(prompt).float().unsqueeze(0).to(next(self.parameters()).device)
-        return decode_pixels(self.generate_pixels(prefix, max_new_pixels, temperature, top_k)[0], errors="replace")
+        return decode_pixels(self.generate_pixels(prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant)[0], errors="replace")

@@ -95,7 +95,8 @@ def test_amp_context_fp32_is_nullcontext():
 
 
 def _run_train(args, cwd=ROOT):
-    env = dict(os.environ, PYTHONPATH=str(ROOT), OMP_NUM_THREADS="1")
+    pypath = str(ROOT) + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
+    env = dict(os.environ, PYTHONPATH=pypath, OMP_NUM_THREADS="1")
     return subprocess.run(
         [sys.executable, str(ROOT / "train.py"), *args],
         cwd=str(cwd), env=env, capture_output=True, text=True, timeout=900,
@@ -135,3 +136,16 @@ def test_train_cli_smoke_and_resume(tmp_path):
     assert resume.returncode == 0, resume.stderr[-3000:]
     assert "resume_from=2" in resume.stdout
     assert "step      3/3" in resume.stdout
+
+
+def test_cpu_state_handles_namedtuple_and_ngram_table_size_cli():
+    from collections import namedtuple
+
+    Pair = namedtuple("Pair", ["a", "b"])
+    p = Pair(torch.ones(2), [torch.zeros(3)])
+    out = train._cpu_state(p)
+    assert isinstance(out, Pair) and out.a.device.type == "cpu" and out.b[0].device.type == "cpu"
+
+    args = train.parse_args(["--data", "README.md", "--preset", "l72", "--ngram-table-size", "4096"])
+    cfg, _ = train.build_config(args)
+    assert cfg.ngram_table_size == 4096
