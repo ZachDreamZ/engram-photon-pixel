@@ -76,7 +76,7 @@ class PortableAdamW(torch.optim.Optimizer):
 
                 exp_avg = state["exp_avg"]
                 exp_avg_sq = state["exp_avg_sq"]
-                state["step"] = state["step"] + 1.0
+                state["step"].add_(1.0)
                 step_t = float(state["step"])
 
                 if wd != 0.0:

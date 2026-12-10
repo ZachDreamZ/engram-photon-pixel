@@ -6,7 +6,7 @@
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/TPM_vs_Byte--LM-5%2C426%C3%97-38bdf8?style=for-the-badge" alt="5426x TPM"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/KV--Cache-576%C3%97_Smaller-10b981?style=for-the-badge" alt="576x Smaller KV-Cache"></a>
   <a href="#-benchmarks"><img src="https://img.shields.io/badge/Quality--0.43_BPB_Gain-f59e0b?style=for-the-badge" alt="-0.43 BPB Gain"></a>
-  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-33%2F33_Passing-22c55e?style=for-the-badge" alt="33/33 Passing"></a>
+  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-37%2F37_Passing-22c55e?style=for-the-badge" alt="37/37 Passing"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge" alt="MIT License"></a>
 </p>
 
@@ -129,6 +129,8 @@ out.loss.backward()
 
 # Bit-exact O(1)-local + L/36-coarse KV-cached generation
 generated = model.generate_pixels(x, max_new_pixels=32, temperature=0.8, top_k=40, use_cache=True)
+# Optional pure-PyTorch INT8 KV-cache (~2x smaller than FP16, 0.266x FP32, verified on RX 590 DirectML):
+# generated = model.generate_pixels(x, max_new_pixels=32, use_cache=True, kv_quant="int8")
 print(decode_pixels(generated[0], errors="replace"))
 
 # Fast Consumer-GPU Training: Hybrid Muon-NS3 + AdamW (-45.5% optimizer VRAM, -0.1375 BPB)
@@ -161,7 +163,7 @@ One CLI wires up the whole verified stack — `preset_config("l72")` + `HybridMu
 ```bash
 # L/72 (1,152x smaller KV-cache): 4,032-byte context, 32 KB per optimizer step
 python train.py --data C:/Python314/Lib --ext .py --preset l72 \
-    --hidden-size 384 --layers 6 --heads 6 \
+    --hidden-size 384 --layers 6 --heads 6 --ngram-table-size 4096 \
     --ctx 4032 --batch-size 8 --grad-accum 1 --steps 20000 \
     --device directml --output-dir runs/l72
 
@@ -186,11 +188,15 @@ python train.py --data README.md --preset l36 --hidden-size 96 --layers 4 \
 | **DirectML, `b=8` + checkpointing** | **28.1 KB/s** | **5.0x** |
 | DirectML, `b=16` + checkpointing | 25.5 KB/s | 4.6x |
 
+**Zero-FLOP Engram Table Scaling & INT8 KV-Cache on RX 590 GME DirectML (`b=8`, `L/72`, `ctx=4,032 B`):**
+- `--ngram-table-size 4096` adds `+917,504` sparse hash-table params (`15.95M → 16.87M`) at **identical throughput (`25.3 KB/s` mean, `28.2–28.8 KB/s` steady)** while lowering loss at every step (`2.8078` vs `2.8836` at step 10), with zero `aten::lerp` CPU fallback warnings thanks to `PortableAdamW`.
+- `kv_quant="int8"` stores coarse `(K, V)` as `int8` + `fp16` scales (`0.266×` FP32 / `0.53×` FP16, max coarse diff `0.0015–0.0024`), running natively on DirectML with faster decode (`610 ms` vs `829 ms`).
+
 Batch size, not recompute, was the real bottleneck: `b=1` starves DirectML's dispatch, while checkpointing costs only ~15% at `b=4`. VRAM peak is reported on CUDA/XPU; DirectML exposes per-tile values that are not byte-summable, so it prints none. Save/resume is verified end to end on DirectML (`privateuse1` storages are opaque to safetensors, so the model is temporarily moved to CPU for the save; all 64.7 MB of optimizer state is copied to CPU before `torch.save`, and restored on resume).
 
 Windows + AMD needs a separate interpreter: `torch-directml` has no wheel for CPython 3.13+, so create the env with Python 3.12 (`py -3.12 -m venv .venv`), then `pip install torch-directml transformers safetensors pytest` — it pins `torch 2.4.1` and works alongside the main install.
 
-### Run Tests (33/33 Passing — Causality, Cache Equivalence, L/72 & L/48, Chunked Loss, Muon, Any-GPU Runtime, Trainer CLI)
+### Run Tests (37/37 Passing — Causality, Cache Equivalence, INT8 KV-Cache, L/72 & L/48, Chunked Loss, PortableAdamW/Muon, Any-GPU Runtime, Trainer CLI)
 ```bash
 pytest -v
 ```

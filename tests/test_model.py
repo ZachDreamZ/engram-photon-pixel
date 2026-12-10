@@ -370,3 +370,29 @@ def test_int8_kv_cache_quantization_l72():
     prefix = torch.randint(32, 126, (1, 30, 3)).float()
     gen_q = model.generate_pixels(prefix, max_new_pixels=12, temperature=0.0, top_k=0, use_cache=True, kv_quant="int8")
     assert gen_q.shape == (1, 42, 3)
+
+
+def test_portable_adamw_loads_torch_adamw_checkpoint():
+    """Verify pre-f173694 checkpoints saved with torch.optim.AdamW resume cleanly into PortableAdamW."""
+    from pixel import PortableAdamW
+
+    torch.manual_seed(5)
+    p1 = torch.randn(16, 16, requires_grad=True)
+    p2 = p1.detach().clone().requires_grad_(True)
+    opt_old = torch.optim.AdamW([p1], lr=3e-3, weight_decay=0.01)
+    for _ in range(3):
+        p1.grad = torch.randn_like(p1)
+        opt_old.step()
+
+    import copy
+    sd = copy.deepcopy(opt_old.state_dict())
+    opt_new = PortableAdamW([p2], lr=3e-3, weight_decay=0.01)
+    opt_new.load_state_dict(sd)
+    p2.data.copy_(p1.data)
+
+    g = torch.randn_like(p1)
+    p1.grad = g.clone()
+    p2.grad = g.clone()
+    opt_old.step()
+    opt_new.step()
+    assert (p1 - p2).abs().max().item() < 1e-6
