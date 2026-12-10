@@ -7,15 +7,11 @@ from pixel.optim import HybridMuonAdamW, WSDScheduler, ModelEMA
 def test_speculative_decode_bit_exact_across_hierarchies():
     for ms in (72, 36, 18):
         torch.manual_seed(0)
-        cfg = PixelConfig(
-            vocab_size=256,
-            d_model=128,
-            n_layers=4,
-            n_heads=4,
-            local_kernel_size=4,
-            macro_stride=ms,
-            use_ngram=True,
-            ngram_table_size=512,
+        from pixel import preset_config
+
+        cfg = preset_config(
+            f"l{ms}", hidden_size=48, num_hidden_layers=4, num_attention_heads=4,
+            intermediate_size=96, max_position_embeddings=96,
         )
         m = PixelForCausalLM(cfg).eval()
         for t0 in (1, 5, 12, 23, 24):
@@ -80,6 +76,10 @@ def test_suffix_index_unlimited_history_lookup():
 
 def test_train_cli_wsd_ema_and_pre_cooldown_resume(tmp_path):
     import os
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import train
 
     corpus_file = tmp_path / "sample.py"
