@@ -35,6 +35,9 @@ class PixelConfig(PretrainedConfig):
         global_conv_kernel=4,
         zero_fuse=True,
         rope_theta=10000.0,
+        skip_ngram=False,
+        coarse_mhc=False,
+        coarse_attn_res=False,
         **kwargs,
     ):
         if channels != 3:
@@ -92,4 +95,7 @@ class PixelConfig(PretrainedConfig):
         self.global_conv_kernel = global_conv_kernel
         self.zero_fuse = zero_fuse
         self.rope_theta = rope_theta
+        self.skip_ngram = skip_ngram
+        self.coarse_mhc = coarse_mhc
+        self.coarse_attn_res = coarse_attn_res
         super().__init__(**kwargs)

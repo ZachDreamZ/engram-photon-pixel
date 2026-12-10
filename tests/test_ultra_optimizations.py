@@ -113,3 +113,95 @@ def test_train_cli_wsd_ema_and_pre_cooldown_resume(tmp_path):
     assert os.path.isdir(out_dir / "pre_cooldown")
     assert os.path.isdir(out_dir / "ema")
     assert os.path.isdir(out_dir / "last")
+
+
+def test_fused_chunked_ce_exact_gradients():
+    from pixel.modeling_pixel import FusedChunkedCEFn
+    import torch.nn.functional as F
+
+    torch.manual_seed(11)
+    h1 = torch.randn(512, 64, requires_grad=True)
+    w1 = torch.randn(256, 64, requires_grad=True)
+    b1 = torch.randn(256, requires_grad=True)
+    t = torch.randint(0, 256, (512,))
+
+    h2 = h1.detach().clone().requires_grad_(True)
+    w2 = w1.detach().clone().requires_grad_(True)
+    b2 = b1.detach().clone().requires_grad_(True)
+
+    loss_ref = F.cross_entropy(F.linear(h1, w1, b1), t)
+    loss_ref.backward()
+    loss_fused = FusedChunkedCEFn.apply(h2, w2, b2, t, 128)
+    loss_fused.backward()
+
+    assert abs(loss_ref.item() - loss_fused.item()) < 1e-6
+    assert (h1.grad - h2.grad).abs().max().item() < 1e-6
+    assert (w1.grad - w2.grad).abs().max().item() < 1e-5
+    assert (b1.grad - b2.grad).abs().max().item() < 1e-5
+
+
+def test_int2_hadamard_kv_cache_generation():
+    torch.manual_seed(2)
+    cfg = PixelConfig(
+        hidden_size=128, num_hidden_layers=4, num_attention_heads=4,
+        local_kernel_size=4, macro_patch=3, coarse_chunk=2, level3_chunk=2,
+        use_hash_ngrams=True, ngram_table_size=256,
+    )
+    m = PixelForCausalLM(cfg).eval()
+    px = torch.randint(32, 126, (1, 24, 3), dtype=torch.float32)
+    out = m.generate_pixels(px, max_new_pixels=12, temperature=0.0, use_cache=True, kv_quant="int2_hadamard")
+    assert out.shape == (1, 36, 3)
+    assert (out >= 0).all() and (out <= 255).all()
+
+
+def test_skip_ngram_bit_exact_cached_vs_uncached():
+    torch.manual_seed(3)
+    cfg = PixelConfig(
+        hidden_size=96, num_hidden_layers=4, num_attention_heads=4,
+        local_kernel_size=4, macro_patch=3, coarse_chunk=2, level3_chunk=1,
+        use_hash_ngrams=True, ngram_table_size=256, skip_ngram=True,
+    )
+    m = PixelForCausalLM(cfg).eval()
+    px = torch.randint(32, 126, (1, 8, 3), dtype=torch.float32)
+    ref = m.generate_pixels(px, max_new_pixels=10, temperature=0.0, use_cache=False)
+    cached = m.generate_pixels(px, max_new_pixels=10, temperature=0.0, use_cache=True, speculative=True)
+    assert torch.equal(ref, cached)
+
+
+def test_opt_in_coarse_mhc_and_attn_res_scaling():
+    torch.manual_seed(4)
+    cfg = PixelConfig(
+        hidden_size=96, num_hidden_layers=6, num_attention_heads=4,
+        local_kernel_size=4, macro_patch=3, coarse_chunk=2, level3_chunk=2,
+        coarse_mhc=True, coarse_attn_res=True,
+    )
+    m = PixelForCausalLM(cfg)
+    x = torch.randint(0, 256, (2, 48, 3), dtype=torch.float32)
+    loss = m(pixel_values=x, labels=x, chunked_loss_bytes=128).loss
+    loss.backward()
+    assert torch.isfinite(loss)
+    # Verify Birkhoff polytope doubly stochastic property on mHC
+    mhc = m.coarse_mhc_layers[0]
+    P = torch.exp(mhc.H_res_logits - mhc.H_res_logits.amax(dim=-1, keepdim=True))
+    for _ in range(mhc.sk_iters):
+        P = P / (P.sum(dim=-1, keepdim=True) + 1e-6)
+        P = P / (P.sum(dim=-2, keepdim=True) + 1e-6)
+    assert torch.linalg.matrix_norm(P, ord=2).item() <= 1.001
+
+
+def test_test_time_engram_memory_and_min_p_sampler():
+    from pixel.modeling_pixel import TestTimeEngramMemory
+    import math, torch.nn.functional as F
+
+    tte = TestTimeEngramMemory(alpha=2.0, surprise_thresh=1.0)
+    seq = list(b"quant_hadamard_v9 " * 3)
+    tte.observe_prefix(seq[:18])
+    base = torch.zeros(256)
+    biased = tte.bias_logits(seq[18:21], base)
+    # Next byte after 'qua' is 'n' (ord('n') == 110)
+    assert biased[ord("n")] > biased[ord("z")]
+
+    # Entropy-adaptive Min-P sampler smoke test
+    scores = torch.randn(2, 256)
+    tok = PixelForCausalLM._sample_byte(scores, temperature=0.8, top_k=40, min_p=0.05, adaptive_temp=True)
+    assert tok.shape == (2,)
