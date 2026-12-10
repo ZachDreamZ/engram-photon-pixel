@@ -326,6 +326,45 @@ class HyperPixelBlock(nn.Module):
         return out, out_kv
 
 
+class _SuffixIndex:
+    """O(1) incremental multi-order suffix lookup table over unlimited byte history.
+
+    Inspired by SuffixDecoding (NeurIPS 2025, arXiv:2411.04975): indexes 6/4/3/2-byte
+    keys as bytes arrive so speculative drafting finds exact matches across the entire
+    context in O(1) dictionary lookups instead of O(W) linear scans.
+    """
+
+    __slots__ = ("hist", "tables", "orders")
+
+    def __init__(self, initial_bytes: list[int], orders=(6, 4, 3, 2)):
+        self.hist: list[int] = []
+        self.orders = orders
+        self.tables: dict[int, dict[tuple[int, ...], int]] = {k: {} for k in orders}
+        self.extend(initial_bytes)
+
+    def extend(self, new_bytes: list[int]) -> None:
+        h = self.hist
+        for b in new_bytes:
+            h.append(b)
+            n = len(h)
+            for k in self.orders:
+                if n > k:
+                    # Index the k-gram that ended at n-2 (so it has at least 1 continuation byte at n-1)
+                    key = tuple(h[n - k - 1 : n - 1])
+                    self.tables[k][key] = n - 1
+
+    def draft(self, max_draft: int) -> list[int]:
+        h = self.hist
+        n = len(h)
+        for k in self.orders:
+            if n < k + 1:
+                continue
+            pos = self.tables[k].get(tuple(h[n - k : n]))
+            if pos is not None and pos < n:
+                return h[pos : min(n, pos + max_draft)]
+        return []
+
+
 class PixelForCausalLM(PixelPreTrainedModel):
     """Tokenizer-free Causal RGB Pixel Language Model (Engram-PHOTON / PHOTON-Pixel).
 
@@ -795,7 +834,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         else:
             u_cur = l_all.new_zeros((b, mp, 3, d))
 
-        hist_list = flat_b[0].tolist() if (speculative and b == 1) else None
+        suffix_idx = _SuffixIndex(flat_b[0].tolist()) if (speculative and b == 1) else None
         generated = []
         step_p = 0
         while step_p < max_new_pixels:
@@ -806,7 +845,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
 
             rem_px = min(mp - slot_p, max_new_pixels - step_p)
             if speculative and b == 1 and rem_px >= 2:
-                draft = self._suffix_draft(hist_list, 3 * rem_px - 1)
+                draft = suffix_idx.draft(3 * rem_px - 1)
                 if len(draft) >= 2:
                     logits_v, l_seq_v, bufs_cat = self._verify_macro_batch(
                         draft, b_hist, loc_bufs, last_l, last_ng, u_cur, slot_p, mp
@@ -843,7 +882,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                         bonus = int(self._sample_byte(logits_v[L : L + 1], temperature, top_k).item())
 
                     emitted = draft[:n_acc] + [bonus]
-                    hist_list.extend(emitted)
+                    suffix_idx.extend(emitted)
                     for i_acc in range(n_acc):
                         macro_l_accum.append(l_seq_v[i_acc : i_acc + 1, :])
                     if n_acc > 0:
@@ -851,7 +890,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                             loc_bufs[idx] = bufs_cat[idx][:, n_acc : n_acc + k_loc - 1, :]
                         if self.use_hash_ngrams:
                             mo = self.ngram_embed.max_order
-                            tail = hist_list[-(mo + 1) : -1]
+                            tail = suffix_idx.hist[-(mo + 1) : -1]
                             if len(tail) < mo:
                                 tail = [0] * (mo - len(tail)) + tail
                             b_hist = torch.tensor([tail], dtype=torch.long, device=out.device)
@@ -950,8 +989,8 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     x_b, loc_bufs[idx] = blk.step(x_b, loc_bufs[idx])
                 last_l = self.local_norm(x_b)[:, 0, :]
                 macro_l_accum.append(last_l)
-                if hist_list is not None:
-                    hist_list.append(int(tok[0].item()))
+                if suffix_idx is not None:
+                    suffix_idx.extend([int(tok[0].item())])
 
             generated.append(torch.stack(pix_bytes, dim=-1).to(out.dtype))
             step_p += 1

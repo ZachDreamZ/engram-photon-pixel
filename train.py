@@ -36,6 +36,8 @@ import torch
 
 from pixel import (
     HybridMuonAdamW,
+    ModelEMA,
+    WSDScheduler,
     PixelConfig,
     PixelForCausalLM,
     detect_device,
@@ -85,6 +87,10 @@ def parse_args(argv=None):
     o.add_argument("--lr-adam", type=float, default=3e-3)
     o.add_argument("--weight-decay", type=float, default=0.01)
     o.add_argument("--cautious-wd", action="store_true", help="Use ICLR 2026 Cautious Weight Decay (arXiv:2510.12402)")
+    o.add_argument("--ns-steps", type=int, default=2, help="Polar Express orthogonalization steps (enforced on --resume too)")
+    o.add_argument("--lr-schedule", default="cosine", choices=["cosine", "wsd"], help="LR schedule: cosine or WSD river-valley (arXiv:2601.09000)")
+    o.add_argument("--cooldown-frac", type=float, default=0.15, help="WSD 1-sqrt cooldown tail fraction (saves pre_cooldown/ checkpoint)")
+    o.add_argument("--ema-decay", type=float, default=0.0, help="Post-cooldown ModelEMA decay (e.g. 0.995; 0 disables)")
     o.add_argument("--grad-clip", type=float, default=1.0, help="0 disables clipping")
     o.add_argument("--warmup-frac", type=float, default=0.03, help="fraction of steps for LR warmup")
     o.add_argument("--min-lr-frac", type=float, default=0.05, help="cosine floor as a fraction of peak LR")
@@ -390,6 +396,7 @@ def main(argv=None):
         model,
         muon_lr=args.lr_muon,
         adam_lr=args.lr_adam,
+        ns_steps=args.ns_steps,
         weight_decay=args.weight_decay,
         cautious_wd=args.cautious_wd,
     )
@@ -397,6 +404,10 @@ def main(argv=None):
     start_step, best_val = 0, float("inf")
     if resume_state is not None:
         opt.load_state_dict(resume_state["optimizer"])
+        # Prevent legacy checkpoints from silently overriding Polar-2 ns_steps or cautious_wd
+        opt.override_resume_hyperparams(
+            ns_steps=args.ns_steps, polar_express=True, cautious_wd=args.cautious_wd
+        )
         start_step = int(resume_state["step"])
         best_val = float(resume_state.get("best_val", float("inf")))
 
@@ -430,9 +441,31 @@ def main(argv=None):
     peak_vram = 0.0
     reset_peak_vram(backend)
 
+    wsd = (
+        WSDScheduler(
+            peak_lr=1.0,
+            min_lr=args.min_lr_frac,
+            total_steps=args.steps,
+            warmup_steps=max(1, int(args.steps * args.warmup_frac)),
+            cooldown_frac=args.cooldown_frac,
+        )
+        if args.lr_schedule == "wsd"
+        else None
+    )
+    ema = None
+    ema_start = wsd.cooldown_start if wsd is not None else int(args.steps * (1.0 - args.cooldown_frac))
+
     for step in range(start_step, args.steps):
-        resume_warmup = min(100, max(1, (args.steps - start_step) // 20)) if start_step > 0 else 0
-        opt.set_lr_scale(lr_scale(step, args.steps, args.warmup_frac, args.min_lr_frac, resume_step=start_step, resume_warmup=resume_warmup))
+        if wsd is not None:
+            scale = wsd.get_lr_scale(step)
+            if wsd.should_save_pre_cooldown(step) and step > start_step:
+                save_checkpoint(model, opt, cfg, args, step, best_val,
+                                os.path.join(args.output_dir, "pre_cooldown"))
+                print(f"[train] step {step}: saved shock-free pre_cooldown/ checkpoint")
+        else:
+            resume_warmup = min(100, max(1, (args.steps - start_step) // 20)) if start_step > 0 else 0
+            scale = lr_scale(step, args.steps, args.warmup_frac, args.min_lr_frac, resume_step=start_step, resume_warmup=resume_warmup)
+        opt.set_lr_scale(scale)
         if switch_step is not None and step == switch_step:
             opt.switch_to_adamw()
             print(f"[train] step {step}: switched all params to AdamW (river-valley refinement)")
@@ -460,6 +493,11 @@ def main(argv=None):
         if args.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         opt.step()
+        if args.ema_decay > 0.0 and step >= ema_start:
+            if ema is None:
+                ema = ModelEMA(model, decay=args.ema_decay)
+            else:
+                ema.update(model)
         tokens_seen += bytes_per_step
         window_loss += step_loss
         window_steps += 1
@@ -501,6 +539,18 @@ def main(argv=None):
                             os.path.join(args.output_dir, "last"))
 
     save_checkpoint(model, opt, cfg, args, args.steps, best_val, os.path.join(args.output_dir, "last"))
+    if ema is not None:
+        ema.apply_to(model)
+        if args.eval_every:
+            ema_val = evaluate(model, corpus, args, device, amp_ctx)
+            print(f"[eval] post-cooldown EMA: val loss {ema_val:.4f} | val bpb {ema_val / LN2:.4f}")
+            with open(log_path, "a") as f:
+                f.write(json.dumps({"step": args.steps, "ema_val_loss": ema_val, "ema_val_bpb": ema_val / LN2}) + "\n")
+            if ema_val < best_val:
+                best_val = ema_val
+                save_checkpoint(model, opt, cfg, args, args.steps, best_val,
+                                os.path.join(args.output_dir, "best"))
+        save_checkpoint(model, opt, cfg, args, args.steps, best_val, os.path.join(args.output_dir, "ema"))
     elapsed = time.time() - t0
     print(
         f"[train] done | {args.steps - start_step} steps | {tokens_seen / 2 ** 20:.2f} MiB seen "

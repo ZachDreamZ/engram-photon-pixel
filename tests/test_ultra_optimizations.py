@@ -64,3 +64,52 @@ def test_hybrid_muon_resume_override():
     assert new_opt.muon.param_groups[0]["ns_steps"] == 2
     assert new_opt.muon.param_groups[0]["polar_express"] is True
     assert new_opt.muon.param_groups[0]["cautious_wd"] is True
+
+
+def test_suffix_index_unlimited_history_lookup():
+    from pixel.modeling_pixel import _SuffixIndex
+
+    # Pattern occurs 1,000 bytes ago (far beyond the old 512-byte linear scan window)
+    pat = [65, 66, 67, 68, 69, 70]
+    cont = [71, 72, 73, 74]
+    filler = [32] * 1000
+    idx = _SuffixIndex(pat + cont + filler + pat)
+    draft = idx.draft(4)
+    assert draft == cont, f"Expected {cont}, got {draft}"
+
+
+def test_train_cli_wsd_ema_and_pre_cooldown_resume(tmp_path):
+    import os
+    import train
+
+    corpus_file = tmp_path / "sample.py"
+    corpus_file.write_text(("def hello(x):\n    return x * 2\n" * 200), encoding="utf-8")
+    out_dir = tmp_path / "run_wsd"
+
+    train.main([
+        "--data", str(corpus_file),
+        "--preset", "l18",
+        "--hidden-size", "64",
+        "--layers", "2",
+        "--heads", "2",
+        "--ctx", "144",
+        "--batch-size", "2",
+        "--grad-accum", "1",
+        "--steps", "6",
+        "--lr-schedule", "wsd",
+        "--cooldown-frac", "0.34",
+        "--ema-decay", "0.9",
+        "--cautious-wd",
+        "--ns-steps", "2",
+        "--eval-every", "3",
+        "--eval-batches", "2",
+        "--save-every", "6",
+        "--log-every", "3",
+        "--device", "cpu",
+        "--no-grad-checkpoint",
+        "--output-dir", str(out_dir),
+    ])
+
+    assert os.path.isdir(out_dir / "pre_cooldown")
+    assert os.path.isdir(out_dir / "ema")
+    assert os.path.isdir(out_dir / "last")

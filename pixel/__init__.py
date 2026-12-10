@@ -3,7 +3,7 @@ from .modeling_pixel import PixelForCausalLM
 from .encoding import Text2PixelColor, PixelColor2Text, encode_text, decode_pixels
 from .data import TextDataset, PixelDataCollator
 from .trainer import PixelTrainer, register_auto_classes
-from .optim import Muon, PortableAdamW, HybridMuonAdamW, zeropower_via_newtonschulz, zeropower_via_polar_express
+from .optim import Muon, PortableAdamW, HybridMuonAdamW, WSDScheduler, ModelEMA, zeropower_via_newtonschulz, zeropower_via_polar_express
 from .runtime import detect_device, get_amp_config, quantize_int8_dynamic, preset_config
 
 __all__ = [
@@ -20,6 +20,8 @@ __all__ = [
     "Muon",
     "PortableAdamW",
     "HybridMuonAdamW",
+    "WSDScheduler",
+    "ModelEMA",
     "zeropower_via_newtonschulz",
     "zeropower_via_polar_express",
     "detect_device",
