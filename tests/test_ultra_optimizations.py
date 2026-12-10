@@ -162,6 +162,8 @@ def test_skip_ngram_bit_exact_cached_vs_uncached():
         use_hash_ngrams=True, ngram_table_size=256, skip_ngram=True,
     )
     m = PixelForCausalLM(cfg).eval()
+    assert getattr(m.ngram_embed, 'skip_ngram', False) is True
+    assert hasattr(m.ngram_embed, 'skip_table')
     px = torch.randint(32, 126, (1, 8, 3), dtype=torch.float32)
     ref = m.generate_pixels(px, max_new_pixels=10, temperature=0.0, use_cache=False)
     cached = m.generate_pixels(px, max_new_pixels=10, temperature=0.0, use_cache=True, speculative=True)
@@ -205,3 +207,36 @@ def test_test_time_engram_memory_and_min_p_sampler():
     scores = torch.randn(2, 256)
     tok = PixelForCausalLM._sample_byte(scores, temperature=0.8, top_k=40, min_p=0.05, adaptive_temp=True)
     assert tok.shape == (2,)
+
+
+def test_eval_step_weight_cache_invalidates_on_load_state_dict():
+    torch.manual_seed(5)
+    cfg = PixelConfig(
+        hidden_size=64, num_hidden_layers=4, num_attention_heads=4,
+        local_kernel_size=4, macro_patch=3, coarse_chunk=2, level3_chunk=1,
+    )
+    m = PixelForCausalLM(cfg).eval()
+    px = torch.randint(32, 126, (1, 8, 3), dtype=torch.float32)
+    out_before = m.generate_pixels(px, max_new_pixels=6, temperature=0.0, use_cache=True)
+
+    # Mutate local_blocks[0].dw.weight via load_state_dict while staying in eval()
+    sd = {k: v.clone() for k, v in m.state_dict().items()}
+    sd["local_blocks.0.dw.weight"] = sd["local_blocks.0.dw.weight"] * -3.5 + 0.25
+    m.load_state_dict(sd)
+    out_after_cached = m.generate_pixels(px, max_new_pixels=6, temperature=0.0, use_cache=True)
+    out_after_uncached = m.generate_pixels(px, max_new_pixels=6, temperature=0.0, use_cache=False)
+    assert torch.equal(out_after_cached, out_after_uncached), "Stale _eval_step_w cache after load_state_dict!"
+
+
+def test_generate_pixels_min_p_adaptive_temp_and_tte_end_to_end():
+    torch.manual_seed(6)
+    cfg = PixelConfig(
+        hidden_size=64, num_hidden_layers=4, num_attention_heads=4,
+        local_kernel_size=4, macro_patch=3, coarse_chunk=2, level3_chunk=1,
+    )
+    m = PixelForCausalLM(cfg).eval()
+    px = torch.randint(48, 90, (1, 12, 3), dtype=torch.float32)
+    out_std = m.generate_pixels(px, max_new_pixels=8, temperature=0.8, top_k=20, min_p=0.05, adaptive_temp=True)
+    out_tte = m.generate_pixels(px, max_new_pixels=8, temperature=0.0, tte_alpha=2.5)
+    assert out_std.shape == (1, 20, 3)
+    assert out_tte.shape == (1, 20, 3)

@@ -188,12 +188,14 @@ class FusedLocalConvBlock(nn.Module):
         h_new = self.norm(x_new)
         h_win = torch.cat([h_buf, h_new], dim=1)
         if not self.training:
-            w = getattr(self, '_eval_step_w', None)
-            if w is None or w.device != h_win.device or w.dtype != h_win.dtype:
-                w = self.dw.weight[:, 0, :].transpose(0, 1).unsqueeze(0).contiguous()
-                self._eval_step_w = w
+            key = (self.dw.weight.data_ptr(), self.dw.weight._version, h_win.device, h_win.dtype)
+            if getattr(self, '_eval_step_key', None) != key:
+                self._eval_step_w = self.dw.weight[:, 0, :].transpose(0, 1).unsqueeze(0).contiguous()
+                self._eval_step_key = key
+            w = self._eval_step_w
         else:
             self._eval_step_w = None
+            self._eval_step_key = None
             w = self.dw.weight[:, 0, :].transpose(0, 1).unsqueeze(0)  # [1, k, D]
         c = (h_win * w).sum(dim=1, keepdim=True)
         if self.dw.bias is not None:
@@ -299,22 +301,23 @@ def _hadamard_sign(d: int, device: torch.device, dtype: torch.dtype) -> torch.Te
 
 
 def _quantize_kv_int2_hadamard(t: torch.Tensor):
-    """Walsh-Hadamard + Gaussian Lloyd-Max 2-bit packed KV (4 values/uint8, ~8,200x compression)."""
+    """Walsh-Hadamard + Gaussian Lloyd-Max 2-bit packed KV (4 values/uint8, shift-free for DirectML)."""
     sign = _hadamard_sign(t.shape[-1], t.device, t.dtype)
     r = _fwht(t * sign)
     std = r.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
     z = r / std
-    q = (z >= -0.9816).to(torch.uint8) + (z >= 0.0).to(torch.uint8) + (z >= 0.9816).to(torch.uint8)
-    packed = q[..., 0::4] | (q[..., 1::4] << 2) | (q[..., 2::4] << 4) | (q[..., 3::4] << 6)
+    q = (z >= -0.9816).to(torch.int16) + (z >= 0.0).to(torch.int16) + (z >= 0.9816).to(torch.int16)
+    packed = (q[..., 0::4] + q[..., 1::4] * 4 + q[..., 2::4] * 16 + q[..., 3::4] * 64).to(torch.uint8)
     return packed, std.to(torch.float16)
 
 
 def _dequantize_kv_int2_hadamard(packed: torch.Tensor, std: torch.Tensor, dtype: torch.dtype):
     centroids = torch.tensor([-1.5104, -0.4528, 0.4528, 1.5104], dtype=dtype, device=packed.device)
-    q0 = (packed & 0x03).long()
-    q1 = ((packed >> 2) & 0x03).long()
-    q2 = ((packed >> 4) & 0x03).long()
-    q3 = ((packed >> 6) & 0x03).long()
+    p = packed.to(torch.int16)
+    q0 = p.remainder(4).long()
+    q1 = (p // 4).remainder(4).long()
+    q2 = (p // 16).remainder(4).long()
+    q3 = (p // 64).long()
     q = torch.stack((q0, q1, q2, q3), dim=-1).reshape(*packed.shape[:-1], packed.size(-1) * 4)
     return centroids[q] * std.to(dtype)
 
@@ -620,6 +623,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     self.d_local,
                     ngram_orders=getattr(config, "ngram_orders", (2, 3, 4)),
                     table_size=getattr(config, "ngram_table_size", 512),
+                    skip_ngram=getattr(config, "skip_ngram", False),
                 )
             self.local_blocks = nn.ModuleList([
                 FusedLocalConvBlock(self.d_local, kernel_size=local_k, eps=config.layer_norm_eps)
@@ -670,10 +674,6 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     else:
                         blocks.append(HyperPixelBlock(config, produce_kv=True))
                 self.blocks = nn.ModuleList(blocks)
-                if self.coarse_mhc:
-                    self.coarse_mhc_layers = nn.ModuleList([SinkhornCoarseMHC(4) for _ in self.coarse_blocks])
-                if self.coarse_attn_res:
-                    self.coarse_attn_res_layers = nn.ModuleList([CoarseLRAttnRes(h, rank=min(16, h)) for _ in self.coarse_blocks])
                 self.norm = RMSNorm(h, eps=config.layer_norm_eps)
 
             self.macro_out = nn.Linear(h, self.bytes_per_macro * self.d_local, bias=False)
@@ -978,7 +978,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return logits, l_seq[0], bufs_cat
 
     @torch.no_grad()
-    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True):
+    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0):
         """Bit-exact O(1)-local + L/18 (2-level) or L/36 (3-level) KV-cached autoregressive generation."""
         b, t0, _ = out.shape
         mp, c2, c3 = self.macro_patch, self.coarse_chunk, self.level3_chunk
@@ -1077,7 +1077,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
         else:
             u_cur = l_all.new_zeros((b, mp, 3, d))
 
-        suffix_idx = _SuffixIndex(flat_b[0].tolist()) if (speculative and b == 1) else None
+        use_spec = bool(speculative and b == 1 and min_p <= 0.0 and not adaptive_temp and tte_alpha <= 0.0)
+        suffix_idx = _SuffixIndex(flat_b[0].tolist()) if use_spec else None
+        tte_mem = None
+        tte_hist = None
+        if tte_alpha > 0.0 and b == 1:
+            tte_mem = TestTimeEngramMemory(alpha=tte_alpha)
+            tte_hist = flat_b[0].tolist()
+            tte_mem.observe_prefix(tte_hist)
         generated = []
         step_p = 0
         while step_p < max_new_pixels:
@@ -1087,7 +1094,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             start_ch = 0
 
             rem_px = min(mp - slot_p, max_new_pixels - step_p)
-            if speculative and b == 1 and rem_px >= 2:
+            if use_spec and rem_px >= 2:
                 draft = suffix_idx.draft(3 * rem_px - 1)
                 if len(draft) >= 2:
                     logits_v, l_seq_v, bufs_cat = self._verify_macro_batch(
@@ -1215,7 +1222,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     gate = torch.sigmoid(self.fuse_gate(torch.cat([u_ch, l_ch], dim=-1)))
                     fused = self.fuse_norm(gate * u_ch + (1.0 - gate) * l_ch + u_ch + l_ch)
                 scores = F.linear(fused[:, 0, 0, :], self.byte_embed.weight, self.out_bias)
-                tok = self._sample_byte(scores, temperature, top_k)
+                if tte_mem is not None:
+                    scores = tte_mem.bias_logits(tte_hist, scores)
+                tok = self._sample_byte(scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp)
+                if tte_mem is not None:
+                    b_val = int(tok[0].item())
+                    surp = -float(F.log_softmax(scores[0], dim=-1)[b_val].item())
+                    tte_mem.observe(tte_hist, b_val, surp)
+                    tte_hist.append(b_val)
                 pix_bytes.append(tok)
 
                 tok_2d = tok.unsqueeze(1)
@@ -1274,14 +1288,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return torch.cat([out, torch.stack(generated, dim=1)], dim=1)
 
     @torch.no_grad()
-    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True):
+    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0):
         self.eval()
         out = pixel_values.unsqueeze(0) if pixel_values.ndim == 2 else pixel_values.clone()
         b = out.size(0)
         max_ctx = self.config.max_position_embeddings
 
         if use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2 and out.size(1) >= 1:
-            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative)
+            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha)
 
         for _ in range(max_new_pixels):
             if self.architecture == "legacy":
@@ -1294,7 +1308,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             else:
                 ctx = out[:, -max_ctx:]
                 r_scores = self(pixel_values=ctx).logits[:, -1, 0]
-                r_byte = self._sample_byte(r_scores, temperature, top_k)
+                r_byte = self._sample_byte(r_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp)
 
                 nxt = torch.zeros((b, 1, 3), dtype=out.dtype, device=out.device)
                 nxt[:, 0, 0] = r_byte.to(out.dtype)
@@ -1303,13 +1317,19 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 for c in (1, 2):
                     ctx = out[:, -max_ctx:]
                     c_scores = self(pixel_values=ctx).logits[:, -2, c]
-                    c_byte = self._sample_byte(c_scores, temperature, top_k)
+                    c_byte = self._sample_byte(c_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp)
                     out[:, -1, c] = c_byte.to(out.dtype)
         return out
 
     @torch.no_grad()
-    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none"):
+    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0):
         from .encoding import encode_text, decode_pixels
 
         prefix = encode_text(prompt).float().unsqueeze(0).to(next(self.parameters()).device)
-        return decode_pixels(self.generate_pixels(prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant)[0], errors="replace")
+        return decode_pixels(
+            self.generate_pixels(
+                prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant,
+                speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha,
+            )[0],
+            errors="replace",
+        )
