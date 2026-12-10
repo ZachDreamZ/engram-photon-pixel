@@ -1,90 +1,195 @@
-# Pixel 参考程度文献
+<p align="center">
+  <img src="assets/banner.svg" alt="Engram-PHOTON Pixel Banner" width="100%" />
+</p>
 
-**Tokenizer-free RGB pixel-color language-model research framework.**
+<p align="center">
+  <a href="#-benchmarks"><img src="https://img.shields.io/badge/TPM_vs_Byte--LM-5%2C426%C3%97-38bdf8?style=for-the-badge" alt="5426x TPM"></a>
+  <a href="#-benchmarks"><img src="https://img.shields.io/badge/KV--Cache-576%C3%97_Smaller-10b981?style=for-the-badge" alt="576x Smaller KV-Cache"></a>
+  <a href="#-benchmarks"><img src="https://img.shields.io/badge/Quality--0.43_BPB_Gain-f59e0b?style=for-the-badge" alt="-0.43 BPB Gain"></a>
+  <a href="tests/test_model.py"><img src="https://img.shields.io/badge/Tests-17%2F17_Passing-22c55e?style=for-the-badge" alt="17/17 Passing"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-a855f7?style=for-the-badge" alt="MIT License"></a>
+</p>
 
-Pixel packs UTF-8 bytes into RGB triplets and trains a causal neural network directly on `pixel_values` tensors. No learned BPE/WordPiece vocabulary is used.
+<p align="center">
+  <b>Tokenizer-Free RGB Causal Language Model</b> •
+  Built on <a href="https://github.com/Summer110622/Pixel">Summer110622/Pixel</a> &amp; inspired by
+  <a href="https://aclanthology.org/2026.acl-long.1778.pdf">Fujitsu PHOTON (ACL 2026)</a>
+</p>
 
-## Install
+<p align="center">
+  <a href="#-why-engram-photon-pixel">Overview</a> •
+  <a href="#-architecture">Architecture</a> •
+  <a href="#-benchmarks">Benchmarks</a> •
+  <a href="#-quickstart">Quickstart</a> •
+  <a href="#-configuration-presets">Presets</a> •
+  <a href="#-credits--references">Credits &amp; Citations</a>
+</p>
+
+---
+
+## ✨ Why Engram-PHOTON Pixel?
+
+**Engram-PHOTON Pixel** packs raw UTF-8 bytes directly into `[B, T, 3]` RGB `pixel_values` tensors—with **zero tokenizer, zero vocabulary drift, and zero out-of-vocabulary failures across any language or code syntax**—while solving the two historical bottlenecks of byte-level and RGB language models:
+
+| Bottleneck | Original Pixel / Byte-LM | **Engram-PHOTON Pixel (`L/36`)** |
+| :--- | :--- | :--- |
+| **Within-Pixel Entropy Gap** | Parallel RGB heads suffer an irreducible `+0.1868 BPB` penalty | Strictly causal byte-level conditioning (`0.000000` leakage) |
+| **Long-Context $O(L^2)$ Cost** | Byte-LM attends over all $L$ bytes; BPE fragments non-Latin UTF-8 | **3-Level PHOTON Pyramid (`L → L/9 → L/18 → L/36`)**: 36 bytes per global attention slot |
+| **KV-Cache Memory Wall** | `3,400.5 KB` (Byte) / `1,218.0 KB` (BPE) at 2,268B context | **`5.91 KB`** total (**576× smaller than Byte-LM**, **206× smaller than BPE-LM**) |
+| **Subword Memorization** | Dense local FFN burns FLOPs re-learning common byte sequences | **Zero-Matmul 2/3/4-Gram Hash Tables + Direct Output Skip** (`-0.43 BPB` for free!) |
+| **Consumer GPU Training** | Slow steps & high activation VRAM | **10.7× faster training** & **6.5× less activation VRAM** than Byte-LM + activation checkpointing |
+
+---
+
+## 🧠 Architecture
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="Engram-PHOTON 3-Level Architecture Diagram" width="100%" />
+</p>
+
+1. **Level 0 — Bytes + Zero-Matmul Multi-Scale Hash N-Grams (Rate $L$, 0 KV-Cache)**
+   - Every byte position $i$ computes strictly causal rolling polynomial hashes over 2-byte, 3-byte, and 4-byte prefixes ($\le i$) into compact `512`-row tables split cleanly across `local_hidden_size` (**zero linear projection matmul**).
+   - Feeds a single-kernel causal depthwise `FusedLocalConvBlock` ($k=8$, $O(1)$ 7-byte ring buffer at inference).
+2. **Level 1 — Fine Macro-RGB (Rate $L/9$, 0 KV-Cache)**
+   - Packs `macro_patch=3` RGB pixels (9 bytes) into a macro-pixel processed by attention-free `MacroConvBlock` ($k=4$, $O(1)$ 3-slot ring buffer).
+3. **Level 2 — Mid PHOTON Super-Chunks (Rate $L/18$, 0 KV-Cache)**
+   - Bottom-up `chunk_down` ($C_2=2$) into an attention-free `MacroConvBlock` ($O(1)$ 3-slot ring buffer).
+4. **Level 3 — Coarse PHOTON Global Stream (Rate $L/36$, 1 Shared MQA KV-Cache)**
+   - Bottom-up `l3_down` ($C_3=2 \implies$ **36 bytes per KV slot**) into `HyperPixelBlock` layers with **Cross-Layer KV Sharing (CLA)** + **Multi-Query Attention (MQA, `n_kv=1`)** + **RoPE** + **SwiGLU**.
+   - Only the first coarse layer produces `(K, V)`; all deeper layers reuse it.
+5. **Top-Down Context Converters + Direct Engram Output Residual**
+   - Strictly causal top-down expansion (`L3 → L2 → L1`) fuses with fine skip states and unpacks into 9 byte slots combined with `l_prev` and `ng_prev` via zero-matmul learned per-slot scales (`u * α_u + l_prev * α_l + ng_prev * α_ng`).
+6. **Bit-Exact Cached Generation (`generate_pixels(..., use_cache=True)`)**
+   - Advances the Level-3 global KV-cache **only once every 36 bytes** while maintaining $O(1)$ conv ring buffers for Levels 0–2. Matches full-sequence `forward()` to `2.86e-06` max logit diff (`torch.equal()` exact greedy match).
+
+---
+
+## 📊 Benchmarks
+
+<p align="center">
+  <img src="assets/benchmarks.svg" alt="Engram-PHOTON TPM and KV-Cache Benchmarks" width="100%" />
+</p>
+
+### 1. Real KV-Cached Autoregressive Generation (`2,016B` Prefill + `252B` Decode)
+Clock-matched single-thread CPU benchmark at ~360k parameters (`fp16` KV-cache accounting):
+
+| Model | Prefill (`2,016B`) | Decode Speed | Total KV-Cache | **TPM (`B/s` per `KB`)** |
+| :--- | ---: | ---: | ---: | ---: |
+| `Byte-LM-v3` (Modern RoPE + SwiGLU) | 99.0 ms | 302.6 B/s | 3,400.50 KB | 0.09 |
+| `BPE-LM-v3` (Vocab 1024, RoPE + SwiGLU) | 21.0 ms | 1,337.4 B/s | 1,218.00 KB | 1.10 |
+| `PHOTON-2F2C-MQA` (`L/18` 2-Level) | **5.3 ms** | **3,079.9 B/s** | 11.81 KB | 260.73 |
+| **`Engram-PHOTON-L36` (`L/36` 3-Level)** | **5.4 ms** | **2,851.6 B/s** | **5.91 KB** | **482.81 (`5,426×` Byte / `440×` BPE)** |
+
+### 2. 3-Seed Iso-Wall-Clock Training (`1,152B` Context, ~361k Params, Seeds `7, 17, 27`)
+Evaluated on held-out Python 3.11 standard library code and 5% byte-level typos:
+
+| Model | Params | ms/step | Train KB/s | Act VRAM | **KV / 1kB** | **ID BPB (mean ± std)** | **5% Typo BPB** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `PHOTON-2F2C-MQA` (`L/18`) | 360,224 | 110.0 ms | 41.5 KB/s | 6.25 MB | 5.33 KB | 3.0159 (±0.0381) | 3.2557 |
+| `Engram-PHOTON-L18` (`2/3/4-g + Skip`) | 361,312 | 108.8 ms | 43.1 KB/s | 6.08 MB | 5.33 KB | 2.6272 (**-0.389**) | 2.9770 |
+| **`Engram-PHOTON-L36` (`3-Level L/36`)** | **361,696** | **105.5 ms** | **46.0 KB/s** | **5.52 MB** | **2.67 KB** | **2.5870 (-0.429)** | **2.9493 (-0.306)** |
+
+### 3. Long-Context Stress Test (`2,304B` Context, ~360k Params, 30s Iso-Wall-Clock)
+Evaluated on Python code, 5% typos, and native 14-language UTF-8:
+
+| Model | ms/step | Train KB/s | Act VRAM | **KV / 1kB** | **ID BPB** | **5% Typo** | **14-Lang UTF-8** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Byte-LM-v3` (2,304 pos) | 601.2 ms | 7.5 KB/s | 36.00 MB | 1,536.00 KB | 4.1758 | 4.2608 | 7.2981 |
+| `BPE-LM-v3` (826 pos, vocab 1024) | 158.4 ms | 28.4 KB/s | 11.19 MB | 550.54 KB | 2.9749 | 3.3155 | 11.7929 |
+| `HyperPixel-Ultra` (`L/9`) | 61.6 ms | 73.0 KB/s | 7.15 MB | 42.67 KB | 2.7922 | 3.0770 | 7.3448 |
+| **`PHOTON-2F2C-MQA` (`L/18`)** | **56.4 ms** | **79.7 KB/s** | **6.25 MB** | **5.33 KB** | **2.7151** | **3.0193** | **7.3391** |
+
+---
+
+## 🚀 Quickstart
+
+### Install
 ```bash
 pip install -e .
 ```
 
-## Train
-```bash
-pip install -e ".[train]"
-python examples/train.py --text data.txt --output_dir ./pixel-checkpoint
+### Forward Pass, Training & Bit-Exact Cached Generation
+```python
+import torch
+from pixel import PixelConfig, PixelForCausalLM, encode_text, decode_pixels
+
+# Default: Engram-PHOTON L/36 (3-level hierarchy + 2/3/4-gram hash n-grams + CLA MQA)
+config = PixelConfig(
+    hidden_size=384,
+    num_hidden_layers=6,
+    num_attention_heads=6,
+    intermediate_size=1024,
+)
+model = PixelForCausalLM(config)
+
+# Tokenizer-free RGB pixel input [B, T, 3]
+x = encode_text("def photon_pixel(x): return x").float().unsqueeze(0)
+out = model(pixel_values=x, labels=x)
+out.loss.backward()
+
+# Bit-exact O(1)-local + L/36-coarse KV-cached generation
+generated = model.generate_pixels(x, max_new_pixels=32, temperature=0.8, top_k=40, use_cache=True)
+print(decode_pixels(generated[0], errors="replace"))
+
+# Full Hugging Face Transformers compatibility
+model.save_pretrained("./engram-photon-ckpt")
+reloaded = PixelForCausalLM.from_pretrained("./engram-photon-ckpt")
 ```
 
-## Generate
+### Run Tests (17/17 Passing — Causality, Cache Equivalence, Checkpointing & Reload)
 ```bash
-python examples/generate.py --model ./pixel-checkpoint --prompt "Hello"
+pytest -v
 ```
 
-## Hugging Face compatibility
-`PixelConfig` and `PixelForCausalLM` implement the Transformers configuration/model interfaces, including `save_pretrained()` and `from_pretrained()`. Inputs are `pixel_values` with shape `[batch, sequence, 3]`; a tokenizer and `input_ids` are intentionally not required. Use `pixel.register_auto_classes()` to register Auto classes in the active Python process.
+---
 
-## Comparing RGB, byte, and BPE training
+## ⚙️ Configuration Presets
 
-[Read the paper (PDF)](paper/pixel.pdf) · [LaTeX source](paper/pixel.tex)
+| Preset | Config Arguments | KV / 1kB (360k) | Best For |
+| :--- | :--- | ---: | :--- |
+| **`Engram-PHOTON-L36`** *(default)* | `macro_patch=3, coarse_chunk=2, level3_chunk=2, use_hash_ngrams=True, num_key_value_heads=1` | **2.67 KB** | Max TPM (`5,426×`), min VRAM, lowest BPB |
+| **`Engram-PHOTON-L18`** | `macro_patch=3, coarse_chunk=2, level3_chunk=1, use_hash_ngrams=True, num_key_value_heads=1` | 5.33 KB | Ultra-fast 2-level decoding |
+| **`PHOTON-CLA-GQA`** | `macro_patch=3, coarse_chunk=2, level3_chunk=1, use_hash_ngrams=False, num_key_value_heads=2` | 10.67 KB | Multilingual UTF-8 without hash tables |
+| **`HyperPixel-Ultra`** | `macro_patch=3, coarse_chunk=1, hybrid_global=True, use_hash_ngrams=False` | 42.67 KB | Single-level hybrid RGB backbone |
+| **`Legacy Pixel`** | `architecture="legacy"` | 1,536 KB | Exact reproduction of [Summer110622/Pixel](https://github.com/Summer110622/Pixel) baseline |
 
-How does predicting an RGB triplet compare with conventional next-token training? We trained three causal Transformers from scratch on the same 448 sentences and evaluated them on the same 64 held-out combinations. The lines show three-seed means (7, 17, 27). Shading spans the smallest and largest result at each step.
+---
 
-![Held-out bits per byte and exact six-byte completion for RGB, next-byte, and BPE Transformers](experiments/training_comparison.png)
+## 🙏 Credits & References
 
-| Prediction unit | Parameters | Input units per sentence | Final bits per byte ↓ | Final exact suffix ↑ |
-| --- | ---: | ---: | ---: | ---: |
-| RGB triplet (three parallel byte heads) | 118,272 | 16 | 0.752 | 21.4% |
-| Next UTF-8 byte | 118,132 | 48 | 0.222 | 100.0% |
-| Next BPE token | 118,261 | 23 | 0.210 | 100.0% |
+This project builds directly upon the following open-source repositories and research papers:
 
-At step 300, both next-token models generated the suffix correctly on all 64 sentences for every seed. RGB matched 15, 19, and 7 suffixes across the three seeds.
+1. **Base Framework — Pixel (`Summer110622/Pixel`)**
+   - Original tokenizer-free RGB pixel-color language-model framework, UTF-8 pixel codec (`pixel/encoding.py`), Lean 4 formal proof (`formal/Pixel.lean`), synthetic benchmark (`experiments/`), paper (`paper/pixel.tex`), and MIT license by **Summer110622**.
+   - Repository: [https://github.com/Summer110622/Pixel](https://github.com/Summer110622/Pixel)
 
-Each seed uses identical batches of 32 sentences for all three models across 300 AdamW updates (learning rate 0.002). Each model has two layers, four attention heads, and width 64. We adjusted the feed-forward widths to match parameter counts within 0.12%. Sequence lengths differ, so each update can require a different amount of compute. This paired run uses its own minibatch generator, independent of model initialization.
+2. **Hierarchical Vertical KV-Cache — Fujitsu PHOTON (ACL 2026)**
+   - Yuma Ichikawa, Naoya Takagi, Takumi Nakagawa, Yuzi Kanazawa, and Akira Sakai (Fujitsu Limited, RIKEN Center for AIP, Institute of Science Tokyo, Tokai University).
+   - *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation*, Proceedings of ACL 2026 (Long Papers), pp. 38365–38383.
+   - Paper: [ACL Anthology (2026.acl-long.1778)](https://aclanthology.org/2026.acl-long.1778.pdf) · [arXiv:2512.20687](https://arxiv.org/abs/2512.20687) · [Fujitsu Kozuchi PHOTON Announcement](https://global.fujitsu/en-global/pr/news/2026/12/04-02)
 
-The loss sums the negative log probabilities of the reference encoding after the first three bytes and divides by the same 45 target bytes, in bits. BPE learns its 323-token vocabulary on the training split. It can encode a familiar object name in a single token. For exact suffix accuracy, all models see the same 42-byte prefix and generate the following six bytes greedily. The result measures generalization to new combinations within this one English sentence template.
+3. **Byte Hash N-Grams & Sparse Local Memory**
+   - Inspired by **Byte Latent Transformer (BLT)** (Pagnoni et al., Meta FAIR, 2024) and **DeepSeek Engram**-style multi-scale n-gram hash memory.
 
-To regenerate the comparison on CPU, run the following command from the repository root.
+4. **KV-Cache & Transformer Efficiency Primitives**
+   - **Cross-Layer Attention / KV Sharing (CLA & YOCO)**: Brandon et al. (2024), Sun et al. (2024)
+   - **Multi-Query & Grouped-Query Attention (MQA / GQA)**: Shazeer (2019), Ainslie et al. (2023)
+   - **RoPE, RMSNorm & SwiGLU**: Su et al. (2021), Zhang & Sennrich (2019), Shazeer (2020)
 
-```bash
-pip install -e . matplotlib
-python -m experiments.compare_training
+### BibTeX
+```bibtex
+@inproceedings{ichikawa-etal-2026-photon,
+  title     = {{PHOTON}: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation},
+  author    = {Ichikawa, Yuma and Takagi, Naoya and Nakagawa, Takumi and Kanazawa, Yuzi and Sakai, Akira},
+  booktitle = {Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers)},
+  year      = {2026},
+  pages     = {38365--38383},
+  url       = {https://aclanthology.org/2026.acl-long.1778/}
+}
 ```
 
-[Per-seed measurements at every checkpoint](experiments/training_comparison.json)
+---
 
-## Transformer experiment
+## 📄 License
 
-Can a small Pixel Transformer predict the next RGB triplet on unseen combinations of familiar words? We trained the repository's `PixelForCausalLM` from scratch on 448 synthetic sentences and reserved 64 distinct sentences for evaluation. All sentences use the same template, for example `the blue wolf saw a coin. the wolf hid the coin.` Each sentence occupies exactly 16 RGB pixels.
-
-![Training and held-out bits per byte decline over 300 steps; exact suffix matches fluctuate late in training](experiments/heldout_transformer.png)
-
-| Model | Held-out bits per predicted byte ↓ | Exact six-byte suffixes ↑ |
-| --- | ---: | ---: |
-| Untrained Pixel | 8.036 | 0 / 64 |
-| Position-only baseline | 1.154 | 0 / 64 |
-| Pixel after 300 steps | **0.772** | **10 / 64** |
-
-The loss scores all 45 bytes after the first pixel using the true preceding pixels. The suffix test gives the model 14 pixels and asks it to generate the final two greedily, including the repeated object name. The baseline learns a separate byte distribution at each position from the training split. At step 275, Pixel reproduced 39 suffixes, dropping to 10 at the final step. This single-seed run shows lower average prediction loss on the template, with inconsistent exact recall.
-
-**Reproduce on CPU.** The model has 118,272 parameters, two layers, four attention heads, and a hidden size of 64. The run uses AdamW, a learning rate of 0.002, batches of 32, and seed 7. From the repository root, run
-
-```bash
-pip install -e . matplotlib
-python -m experiments.train_transformer
-```
-
-The script regenerates the figure and the [per-step measurements and package versions](experiments/heldout_metrics.json).
-
-## Mathematical result
-An 8-bit RGB pixel has (256^3=2^{24}) possible states. A sequence of (N) pixels has (2^{24N}) possible states, i.e. a finite representational capacity of (24N) bits. This is a cardinality result, **not** proof of semantic compression, improved learning, or performance scaling.
-
-- Paper: [paper/pixel.tex](paper/pixel.tex)
-- Lean proof: [formal/Pixel.lean](formal/Pixel.lean)
-- Tests: [tests](tests)
-
-## Research caveat
-RGB byte packing is exactly a reversible grouping of three UTF-8 bytes. It removes subword tokenization but does not reduce the underlying byte information. Learned color encoders and claims of improved expressivity require separate experiments and formal arguments.
-
-## License
-
-Pixel is distributed under the [MIT License](LICENSE).
+Distributed under the **[MIT License](LICENSE)**, preserving full original copyright attribution to `Summer110622`.

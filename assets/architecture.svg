@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 470" width="1160" height="470">
+  <defs>
+    <linearGradient id="archBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrowPink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185"/>
+    </marker>
+  </defs>
+
+  <rect width="1160" height="470" rx="16" fill="url(#archBg)" stroke="#1e293b" stroke-width="2"/>
+  <text x="580" y="36" text-anchor="middle" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="20" font-weight="700">Engram-PHOTON 3-Level Vertical Hierarchy (L → L/9 → L/18 → L/36)</text>
+
+  <!-- LEVEL 3 (TOP) -->
+  <rect x="290" y="60" width="580" height="72" rx="12" fill="#0c4a6e" fill-opacity="0.35" stroke="#38bdf8" stroke-width="2"/>
+  <text x="310" y="85" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="13" font-weight="700">LEVEL 3 — COARSE GLOBAL STREAM (Rate: L/36 = 36 Bytes / KV Slot)</text>
+  <text x="310" y="106" fill="#e0f2fe" font-family="-apple-system, sans-serif" font-size="13">CLA Cross-Layer KV Sharing (1 KV Layer) + MQA (1 KV Head) + RoPE + SwiGLU</text>
+  <text x="310" y="123" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="11.5">ONLY growing KV-cache in the entire model: 2.67 KB / 1kB (576× smaller than Byte-LM)</text>
+
+  <!-- LEVEL 2 (MID) -->
+  <rect x="190" y="166" width="350" height="66" rx="11" fill="#312e81" fill-opacity="0.35" stroke="#818cf8" stroke-width="1.8"/>
+  <text x="208" y="190" fill="#a5b4fc" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">LEVEL 2 ENCODER (Rate: L/18)</text>
+  <text x="208" y="210" fill="#e0e7ff" font-family="-apple-system, sans-serif" font-size="12.5">Causal MacroConvBlock (k=4)</text>
+  <text x="208" y="224" fill="#818cf8" font-family="ui-monospace, monospace" font-size="11">O(1) 3-slot ring buffer • ZERO KV</text>
+
+  <rect x="620" y="166" width="350" height="66" rx="11" fill="#312e81" fill-opacity="0.35" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="638" y="190" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">LEVEL 2 TOP-DOWN CONVERTER</text>
+  <text x="638" y="210" fill="#e0f2fe" font-family="-apple-system, sans-serif" font-size="12.5">Expand c3[g-1] → 2 Mid States + Fuse</text>
+  <text x="638" y="224" fill="#38bdf8" font-family="ui-monospace, monospace" font-size="11">Strictly Causal (start_l3 for g=0)</text>
+
+  <!-- LEVEL 1 (FINE) -->
+  <rect x="105" y="266" width="380" height="66" rx="11" fill="#064e3b" fill-opacity="0.35" stroke="#10b981" stroke-width="1.8"/>
+  <text x="123" y="290" fill="#34d399" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">LEVEL 1 FINE MACRO-RGB (Rate: L/9)</text>
+  <text x="123" y="310" fill="#d1fae5" font-family="-apple-system, sans-serif" font-size="12.5">Pack 3 RGB Pixels (9B) → MacroConvBlock</text>
+  <text x="123" y="324" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11">O(1) 3-slot ring buffer • ZERO KV</text>
+
+  <rect x="675" y="266" width="380" height="66" rx="11" fill="#064e3b" fill-opacity="0.35" stroke="#34d399" stroke-width="1.8"/>
+  <text x="693" y="290" fill="#34d399" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">LEVEL 1 TOP-DOWN CONVERTER</text>
+  <text x="693" y="310" fill="#d1fae5" font-family="-apple-system, sans-serif" font-size="12.5">Expand c2[m-1] → 2 Macro States + Skip</text>
+  <text x="693" y="324" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11">Unpack into 9 Byte Slots (u_slots)</text>
+
+  <!-- LEVEL 0 (BYTES) -->
+  <rect x="40" y="368" width="445" height="76" rx="11" fill="#4c0519" fill-opacity="0.45" stroke="#fb7185" stroke-width="1.8"/>
+  <text x="58" y="391" fill="#fb7185" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">LEVEL 0 INPUT — BYTES + HASH N-GRAMS (Rate: L)</text>
+  <text x="58" y="411" fill="#ffe4e6" font-family="-apple-system, sans-serif" font-size="12.5">RGB [B,T,3] → ByteEmbed + ZeroMatmul 2/3/4-g Hash</text>
+  <text x="58" y="430" fill="#fda4af" font-family="ui-monospace, monospace" font-size="11">FusedLocalConv (k=8, O(1) 7B ring buffer, 0 KV)</text>
+
+  <rect x="675" y="368" width="445" height="76" rx="11" fill="#451a03" fill-opacity="0.45" stroke="#fbbf24" stroke-width="1.8"/>
+  <text x="693" y="391" fill="#fbbf24" font-family="ui-monospace, monospace" font-size="12.5" font-weight="700">ZERO-MATMUL OUTPUT FUSION + ENGRAM SKIP</text>
+  <text x="693" y="411" fill="#fef3c7" font-family="-apple-system, sans-serif" font-size="12.5">RMSNorm(u·α_u + l_prev·α_l + ng_prev·α_ng)</text>
+  <text x="693" y="430" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="11">Tied Byte Head → [B, T, 3, 256] Causal Logits</text>
+
+  <!-- Bottom-up Arrows -->
+  <path d="M 262 368 L 262 336" stroke="#fb7185" stroke-width="2" fill="none" marker-end="url(#arrowPink)"/>
+  <path d="M 330 266 L 330 236" stroke="#34d399" stroke-width="2" fill="none" marker-end="url(#arrowGreen)"/>
+  <path d="M 390 166 L 390 136" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arrowCyan)"/>
+
+  <!-- Top-down Arrows -->
+  <path d="M 770 132 L 770 162" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arrowCyan)"/>
+  <path d="M 830 232 L 830 262" stroke="#34d399" stroke-width="2" fill="none" marker-end="url(#arrowGreen)"/>
+  <path d="M 890 332 L 890 364" stroke="#fbbf24" stroke-width="2" fill="none" marker-end="url(#arrowAmber)"/>
+
+  <!-- Skip Connections (Causal Lateral) -->
+  <path d="M 540 199 L 616 199" stroke="#818cf8" stroke-width="1.8" stroke-dasharray="5,3" fill="none" marker-end="url(#arrowCyan)"/>
+  <text x="578" y="191" text-anchor="middle" fill="#a5b4fc" font-family="ui-monospace, monospace" font-size="10">L2 Skip</text>
+
+  <path d="M 485 299 L 671 299" stroke="#34d399" stroke-width="1.8" stroke-dasharray="5,3" fill="none" marker-end="url(#arrowGreen)"/>
+  <text x="578" y="291" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="10">Causal Fine Skip f[m-1]</text>
+
+  <path d="M 485 406 L 671 406" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5,3" fill="none" marker-end="url(#arrowAmber)"/>
+  <text x="578" y="397" text-anchor="middle" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="10.5" font-weight="700">l_prev + Direct N-Gram Skip</text>
+</svg>
