@@ -553,7 +553,11 @@ def main(argv=None):
             continue
 
         if args.grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            if not torch.isfinite(grad_norm):
+                opt.zero_grad(set_to_none=True)
+                print(f"[train] step {step}: non-finite grad_norm ({float(grad_norm)}), skipped")
+                continue
         opt.step()
         if args.ema_decay > 0.0 and step >= ema_start:
             if ema is None:
@@ -572,7 +576,7 @@ def main(argv=None):
             vram = vram_mb(backend)
             if vram is not None:
                 peak_vram = max(peak_vram, vram)
-            vram_txt = f" | {peak_vram:.2f} GB VRAM" if vram is not None else ""
+            vram_txt = f" | {peak_vram / 1024:.2f} GB VRAM" if vram is not None else ""
             print(
                 f"step {step + 1:>6}/{args.steps} | loss {window_mean:.4f} (last {step_loss:.4f}) "
                 f"| bpb {window_mean / LN2:.4f} | lr {step_lr:.2e} | {bps / 1024:.1f} KB/s{vram_txt}"

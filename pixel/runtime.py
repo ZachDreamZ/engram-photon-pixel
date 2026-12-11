@@ -2,7 +2,7 @@
 
 100% pure PyTorch — zero custom CUDA/Triton kernels required.
 Automatically configures the fastest safe device and precision across:
-  - NVIDIA CUDA (bf16 on Ampere+, fp16+GradScaler on Pascal/Turing/Volta)
+  - NVIDIA CUDA (bf16 on Ampere+ sm_80+, native fp16 Tensor Cores on Turing/Volta/Pascal)
   - AMD ROCm (bf16 on RDNA3/CDNA, fp16+GradScaler on Polaris RX 590 / RDNA1-2)
   - Windows DirectML via `torch-directml` (AMD RX 590 / Intel / NVIDIA on Windows)
   - Apple Silicon MPS
@@ -56,6 +56,12 @@ def get_amp_config(device=None, backend: str = None, allow_bf16: bool = True):
 
     if backend in ("cuda", "rocm"):
         bf16_ok = allow_bf16 and torch.cuda.is_bf16_supported()
+        if bf16_ok and backend == "cuda":
+            # Require native hardware bf16 Tensor Cores (Ampere sm_80+); Turing T4 emulates bf16 slowly
+            try:
+                bf16_ok = torch.cuda.get_device_capability(device)[0] >= 8
+            except Exception:
+                pass
         if bf16_ok:
             return lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16), None, torch.bfloat16
         scaler = torch.amp.GradScaler("cuda")

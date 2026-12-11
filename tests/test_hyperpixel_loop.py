@@ -166,3 +166,18 @@ def test_train_cli_hyperpixel_loop_rlp_smoke(tmp_path):
     assert res.returncode == 0, res.stderr[-2500:]
     assert "step      2/2" in res.stdout
     assert (out / "last" / "config.json").is_file()
+
+
+def test_cuda_amp_prefers_native_fp16_on_turing(monkeypatch):
+    from pixel import get_amp_config
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    # Turing T4 (sm_75) should pick native fp16 Tensor Cores instead of emulated bf16
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (7, 5))
+    _, _, dtype_t4 = get_amp_config(torch.device("cuda"), "cuda")
+    assert dtype_t4 is torch.float16
+
+    # Ampere+ (sm_80) should pick bf16
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 0))
+    _, _, dtype_a100 = get_amp_config(torch.device("cuda"), "cuda")
+    assert dtype_a100 is torch.bfloat16
