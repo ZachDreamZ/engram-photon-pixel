@@ -15,7 +15,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+        x_f = x.float()
+        return (x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
 
 
 _ROPE_CACHE = {}
@@ -158,10 +159,11 @@ class FastContextGate(nn.Module):
         self.bias = nn.Parameter(torch.tensor(0.5))
 
     def forward(self, h, e):
-        ek = e * self.k_scale
-        dot = (h * ek).sum(dim=-1, keepdim=True)
-        denom = torch.sqrt(h.pow(2).sum(dim=-1, keepdim=True) * ek.pow(2).sum(dim=-1, keepdim=True) + self.eps)
-        return torch.sigmoid((dot / denom) * self.temp + self.bias)
+        h_f = h.float()
+        ek_f = (e * self.k_scale).float()
+        dot = (h_f * ek_f).sum(dim=-1, keepdim=True)
+        denom = torch.sqrt(h_f.pow(2).sum(dim=-1, keepdim=True) * ek_f.pow(2).sum(dim=-1, keepdim=True) + self.eps)
+        return torch.sigmoid((dot / denom) * self.temp.float() + self.bias.float()).to(h.dtype)
 
 
 class FusedLocalConvBlock(nn.Module):
@@ -332,17 +334,19 @@ class FusedChunkedCEFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, flat_h, weight, bias, flat_t, chunk_bytes, z_loss=0.0):
         n = flat_h.size(0)
-        total_loss = flat_h.new_zeros(())
+        total_loss = flat_h.new_zeros((), dtype=torch.float32)
+        w_f = weight.float()
+        b_f = bias.float() if bias is not None else None
         for s in range(0, n, chunk_bytes):
             e = min(n, s + chunk_bytes)
-            logits = F.linear(flat_h[s:e], weight, bias)
+            logits = F.linear(flat_h[s:e].float(), w_f, b_f)
             total_loss = total_loss + F.cross_entropy(logits, flat_t[s:e], reduction="sum")
             if z_loss:
                 total_loss = total_loss + z_loss * torch.logsumexp(logits, dim=-1).pow(2).sum()
         ctx.save_for_backward(flat_h, weight, bias, flat_t)
         ctx.chunk_bytes = chunk_bytes
         ctx.z_loss = float(z_loss)
-        return total_loss / n
+        return (total_loss / n).to(flat_h.dtype)
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -350,16 +354,18 @@ class FusedChunkedCEFn(torch.autograd.Function):
         chunk_bytes = ctx.chunk_bytes
         z_loss = getattr(ctx, "z_loss", 0.0)
         n = flat_h.size(0)
-        scale = grad_out / n
+        scale = grad_out.float() / n
+        w_f = weight.float()
+        b_f = bias.float() if bias is not None else None
         grad_h = torch.empty_like(flat_h) if ctx.needs_input_grad[0] else None
-        grad_w = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
-        grad_b = torch.zeros_like(bias) if (bias is not None and ctx.needs_input_grad[2]) else None
+        grad_w = torch.zeros_like(w_f) if ctx.needs_input_grad[1] else None
+        grad_b = torch.zeros_like(b_f) if (b_f is not None and ctx.needs_input_grad[2]) else None
 
         for s in range(0, n, chunk_bytes):
             e = min(n, s + chunk_bytes)
-            hc = flat_h[s:e]
+            hc = flat_h[s:e].float()
             tc = flat_t[s:e]
-            logits = F.linear(hc, weight, bias)
+            logits = F.linear(hc, w_f, b_f)
             probs = torch.softmax(logits, dim=-1)
             dlogits = None
             if z_loss:
@@ -368,11 +374,15 @@ class FusedChunkedCEFn(torch.autograd.Function):
             probs[torch.arange(e - s, device=tc.device), tc] -= 1.0
             dlogits = probs * scale if dlogits is None else dlogits + probs * scale
             if grad_h is not None:
-                grad_h[s:e] = dlogits @ weight
+                grad_h[s:e] = (dlogits @ w_f).to(flat_h.dtype)
             if grad_w is not None:
                 grad_w.addmm_(dlogits.t(), hc)
             if grad_b is not None:
                 grad_b.add_(dlogits.sum(dim=0))
+        if grad_w is not None:
+            grad_w = grad_w.to(weight.dtype)
+        if grad_b is not None:
+            grad_b = grad_b.to(bias.dtype)
         return grad_h, grad_w, grad_b, None, None, None
 
 
@@ -389,12 +399,14 @@ class SinkhornCoarseMHC(nn.Module):
         self.alpha = nn.Parameter(torch.tensor(0.25))
 
     def mix_in(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        P = torch.exp(self.H_res_logits - self.H_res_logits.amax(dim=-1, keepdim=True))
+        logits_f = self.H_res_logits.float()
+        P = torch.exp(logits_f - logits_f.amax(dim=-1, keepdim=True))
         for _ in range(self.sk_iters):
             P = P / (P.sum(dim=-1, keepdim=True) + 1e-6)
             P = P / (P.sum(dim=-2, keepdim=True) + 1e-6)
+        P = P.to(streams.dtype)
         mixed = torch.einsum("ij,btjd->btid", P, streams)
-        w_pre = F.softmax(self.H_pre, dim=0)
+        w_pre = F.softmax(self.H_pre.float(), dim=0).to(streams.dtype)
         x_in = torch.einsum("i,btid->btd", w_pre, streams)
         return mixed, x_in
 
@@ -1063,10 +1075,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
         flat_t = targets_3d.reshape(-1)
         n = flat_t.numel()
         step = chunk_bytes if chunk_bytes > 0 else n
+        w_f = self.byte_embed.weight.float()
+        b_f = self.out_bias.float()
         parts = []
         for s in range(0, n, step):
             e = min(n, s + step)
-            logits_c = F.linear(flat_h[s:e], self.byte_embed.weight, self.out_bias)
+            logits_c = F.linear(flat_h[s:e].float(), w_f, b_f)
             parts.append(F.cross_entropy(logits_c, flat_t[s:e], reduction="none"))
         return torch.cat(parts, dim=0)
 
@@ -1105,10 +1119,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
             flat_h = think_fused.reshape(-1, think_fused.size(-1))
             n = flat_h.size(0)
             step = chunked_loss_bytes if chunked_loss_bytes > 0 else n
-            z_acc = flat_h.new_zeros(())
+            w_f = self.byte_embed.weight.float()
+            b_f = self.out_bias.float()
+            z_acc = flat_h.new_zeros((), dtype=torch.float32)
             for s in range(0, n, step):
                 e = min(n, s + step)
-                lg = F.linear(flat_h[s:e], self.byte_embed.weight, self.out_bias)
+                lg = F.linear(flat_h[s:e].float(), w_f, b_f)
                 z_acc = z_acc + torch.logsumexp(lg, dim=-1).pow(2).sum()
             loss = loss + float(z_loss) * (z_acc / n)
         mtp_loss = self._compute_mtp_loss(think_fused, targets, chunk_bytes=chunked_loss_bytes, mtp_weight=mtp_weight)
