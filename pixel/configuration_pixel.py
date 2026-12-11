@@ -38,6 +38,14 @@ class PixelConfig(PretrainedConfig):
         skip_ngram=False,
         coarse_mhc=False,
         coarse_attn_res=False,
+        coarse_loops=1,
+        coarse_max_loops=4,
+        last_loop_kv=True,
+        ngpt_coarse=False,
+        coarse_swa_window=0,
+        dms_kv=False,
+        dms_window=16,
+        mtp_horizon=0,
         **kwargs,
     ):
         if channels != 3:
@@ -52,6 +60,16 @@ class PixelConfig(PretrainedConfig):
             raise ValueError("coarse_chunk must be >= 1")
         if level3_chunk < 1:
             raise ValueError("level3_chunk must be >= 1")
+        if coarse_loops < 1:
+            raise ValueError("coarse_loops must be >= 1")
+        if coarse_max_loops < coarse_loops:
+            coarse_max_loops = coarse_loops
+        if coarse_swa_window < 0:
+            raise ValueError("coarse_swa_window must be >= 0")
+        if dms_window < 1:
+            raise ValueError("dms_window must be >= 1")
+        if mtp_horizon < 0:
+            raise ValueError("mtp_horizon must be >= 0")
         if num_key_value_heads is None:
             num_key_value_heads = 1 if coarse_chunk >= 2 else max(1, num_attention_heads // 2)
         if num_attention_heads % num_key_value_heads:
@@ -98,4 +116,12 @@ class PixelConfig(PretrainedConfig):
         self.skip_ngram = skip_ngram
         self.coarse_mhc = coarse_mhc
         self.coarse_attn_res = coarse_attn_res
+        self.coarse_loops = coarse_loops
+        self.coarse_max_loops = coarse_max_loops
+        self.last_loop_kv = last_loop_kv
+        self.ngpt_coarse = ngpt_coarse
+        self.coarse_swa_window = coarse_swa_window
+        self.dms_kv = dms_kv
+        self.dms_window = dms_window
+        self.mtp_horizon = mtp_horizon
         super().__init__(**kwargs)

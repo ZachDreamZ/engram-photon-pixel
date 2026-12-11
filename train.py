@@ -69,16 +69,37 @@ def parse_args(argv=None):
     d.add_argument("--batch-size", type=int, default=2, help="micro-batch size")
 
     m = p.add_argument_group("model")
-    m.add_argument("--preset", default="l72", choices=["l72", "l48", "l36", "l18"],
-                   help="verified KV-cache preset")
+    m.add_argument("--preset", default="l72",
+                   choices=["l72", "l48", "l36", "l18", "l72_loop", "l36_loop", "300m_loop", "3b_loop"],
+                   help="verified KV-cache / HyperPixel-Loop preset")
     m.add_argument("--hidden-size", type=int, default=384)
     m.add_argument("--layers", type=int, default=6)
     m.add_argument("--heads", type=int, default=6)
     m.add_argument("--intermediate-size", type=int, default=0, help="0 = 4 * hidden_size")
     m.add_argument("--engram-gate", action="store_true",
                    help="enable the zero-matmul DeepSeek Engram FastContextGate")
+    m.add_argument("--skip-ngram", action="store_true",
+                   help="enable dilated skip-gram Engram table")
     m.add_argument("--ngram-table-size", type=int, default=0,
                    help="Engram hash table rows per order (0 = config default 512; 4096-8192 gives -0.21 to -0.27 BPB at 0 extra FLOPs)")
+    m.add_argument("--coarse-loops", type=int, default=0,
+                   help="Elastic Latent Recurrence (ELR) coarse loop count (0 = preset default; 2-4 for looped thinking)")
+    m.add_argument("--mixed-loops", action="store_true",
+                   help="ELR mixed-depth training: sample loop count k in [1..coarse_loops] per micro-batch")
+    m.add_argument("--ngpt-coarse", action="store_true",
+                   help="enable NVIDIA Dory/nGPT hyperspherical normalization in looped coarse trunk")
+    m.add_argument("--dms-kv", action="store_true",
+                   help="enable NVIDIA DMS learned delayed KV eviction gates")
+    m.add_argument("--swa-window", type=int, default=0,
+                   help="3:1 Sliding-Window Attention coarse window size (0 = preset default)")
+    m.add_argument("--mtp-horizon", type=int, default=0,
+                   help="Multi-Token/Byte Prediction directional lookahead horizon (0 = preset default)")
+    m.add_argument("--coarse-mhc", action="store_true",
+                   help="enable DeepSeek Sinkhorn mHC across coarse layers (recommended for L>=12)")
+    m.add_argument("--coarse-attn-res", action="store_true",
+                   help="enable Kimi LR-AttnRes across coarse layers (recommended for L>=12)")
+    m.add_argument("--no-last-loop-kv", action="store_true",
+                   help="use per-loop KV cache instead of flat 1x last-loop KV caching")
 
     o = p.add_argument_group("optimization")
     o.add_argument("--steps", type=int, default=2000, help="optimizer steps")
@@ -90,6 +111,8 @@ def parse_args(argv=None):
     o.add_argument("--ns-steps", type=int, default=2, help="Polar Express orthogonalization steps (enforced on --resume too)")
     o.add_argument("--z-loss", type=float, default=0.0, help="logsumexp^2 auxiliary loss coefficient (e.g. 1e-4)")
     o.add_argument("--muon-clip", type=float, default=0.0, help="Kimi-style QK spectral clip threshold (0 disables)")
+    o.add_argument("--rlp-weight", type=float, default=0.0,
+                   help="NVIDIA RLP (ICLR 2026) info-gain directional pretraining weight (requires coarse_loops >= 2)")
     o.add_argument("--lr-schedule", default="cosine", choices=["cosine", "wsd"], help="LR schedule: cosine or WSD river-valley (arXiv:2601.09000)")
     o.add_argument("--cooldown-frac", type=float, default=0.15, help="WSD 1-sqrt cooldown tail fraction (saves pre_cooldown/ checkpoint)")
     o.add_argument("--ema-decay", type=float, default=0.0, help="Post-cooldown ModelEMA decay (e.g. 0.995; 0 disables)")
@@ -221,15 +244,40 @@ def preset_granularity(cfg):
 
 
 def build_config(args):
-    cfg = preset_config(
-        args.preset,
-        hidden_size=args.hidden_size,
-        num_hidden_layers=args.layers,
-        num_attention_heads=args.heads,
-        intermediate_size=args.intermediate_size or 4 * args.hidden_size,
-        engram_gate=args.engram_gate,
-        **({"ngram_table_size": args.ngram_table_size} if getattr(args, "ngram_table_size", 0) > 0 else {}),
-    )
+    is_sized_preset = args.preset.lower() in ("300m_loop", "3b_loop")
+    overrides = {}
+    if not is_sized_preset or args.hidden_size != 384:
+        overrides["hidden_size"] = args.hidden_size
+        overrides["intermediate_size"] = args.intermediate_size or 4 * args.hidden_size
+    elif args.intermediate_size:
+        overrides["intermediate_size"] = args.intermediate_size
+    if not is_sized_preset or args.layers != 6:
+        overrides["num_hidden_layers"] = args.layers
+    if not is_sized_preset or args.heads != 6:
+        overrides["num_attention_heads"] = args.heads
+    if args.engram_gate:
+        overrides["engram_gate"] = True
+    if getattr(args, "skip_ngram", False):
+        overrides["skip_ngram"] = True
+    if getattr(args, "ngram_table_size", 0) > 0:
+        overrides["ngram_table_size"] = args.ngram_table_size
+    if getattr(args, "coarse_loops", 0) > 0:
+        overrides["coarse_loops"] = args.coarse_loops
+    if getattr(args, "ngpt_coarse", False):
+        overrides["ngpt_coarse"] = True
+    if getattr(args, "dms_kv", False):
+        overrides["dms_kv"] = True
+    if getattr(args, "swa_window", 0) > 0:
+        overrides["coarse_swa_window"] = args.swa_window
+    if getattr(args, "mtp_horizon", 0) > 0:
+        overrides["mtp_horizon"] = args.mtp_horizon
+    if getattr(args, "coarse_mhc", False):
+        overrides["coarse_mhc"] = True
+    if getattr(args, "coarse_attn_res", False):
+        overrides["coarse_attn_res"] = True
+    if getattr(args, "no_last_loop_kv", False):
+        overrides["last_loop_kv"] = False
+    cfg = preset_config(args.preset, **overrides)
     gran = preset_granularity(cfg)
     ctx = (args.ctx // gran) * gran
     if ctx != args.ctx:
@@ -476,11 +524,22 @@ def main(argv=None):
         opt.zero_grad(set_to_none=True)
         step_loss, step_lr = 0.0, 0.0
         nonfinite = False
-        for _ in range(args.grad_accum):
+        for micro_i in range(args.grad_accum):
             x = corpus.sample(args.batch_size).to(device, non_blocking=True)
+            k_cur = None
+            if getattr(args, "mixed_loops", False) and getattr(cfg, "coarse_loops", 1) > 1:
+                k_cur = 1 + ((step * args.grad_accum + micro_i) % cfg.coarse_loops)
             with amp_ctx():
-                loss = model(pixel_values=x, labels=x,
-                             chunked_loss_bytes=args.chunked_loss_bytes, z_loss=args.z_loss).loss / args.grad_accum
+                if getattr(args, "rlp_weight", 0.0) > 0.0 and (k_cur or getattr(cfg, "coarse_loops", 1)) > 1:
+                    loss = model.compute_rlp_loss(
+                        pixel_values=x, labels=x, num_loops=k_cur,
+                        chunked_loss_bytes=args.chunked_loss_bytes,
+                        z_loss=args.z_loss, rlp_weight=args.rlp_weight,
+                    ) / args.grad_accum
+                else:
+                    loss = model(pixel_values=x, labels=x,
+                                 chunked_loss_bytes=args.chunked_loss_bytes,
+                                 z_loss=args.z_loss, num_loops=k_cur).loss / args.grad_accum
             if not torch.isfinite(loss):
                 nonfinite = True
                 break

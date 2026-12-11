@@ -4,7 +4,7 @@ from .encoding import Text2PixelColor, PixelColor2Text, encode_text, decode_pixe
 from .data import TextDataset, PixelDataCollator
 from .trainer import PixelTrainer, register_auto_classes
 from .optim import Muon, PortableAdamW, HybridMuonAdamW, WSDScheduler, ModelEMA, zeropower_via_newtonschulz, zeropower_via_polar_express
-from .runtime import detect_device, get_amp_config, quantize_int8_dynamic, preset_config
+from .runtime import detect_device, get_amp_config, quantize_int8_dynamic, preset_config, estimate_num_params
 
 __all__ = [
     "PixelConfig",
@@ -32,4 +32,5 @@ __all__ = [
     "get_amp_config",
     "quantize_int8_dynamic",
     "preset_config",
+    "estimate_num_params",
 ]
