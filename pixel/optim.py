@@ -223,18 +223,26 @@ class HybridMuonAdamW:
         min_matrix_dim: int = 16,
         polar_express: bool = True,
         cautious_wd: bool = False,
+        muon_clip: float = 0.0,
     ):
         self.model = model
         self.muon_lr = muon_lr
         self.adam_lr = adam_lr
         self.weight_decay = weight_decay
         self.cautious_wd = cautious_wd
+        self.muon_clip = float(muon_clip)
+        self._clip_iters = 10
+        self._clip_params = []
+        self._clip_vecs = {}
         self.switched = False
 
         muon_params, adam_params = [], []
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
+            lname = name.lower()
+            if p.ndim == 2 and any(tok in lname for tok in ("wq", "wkv", "q_proj", "k_proj")):
+                self._clip_params.append((name, p))
             is_hidden_2d = (
                 p.ndim == 2
                 and "embed" not in name
@@ -298,9 +306,36 @@ class HybridMuonAdamW:
         if self.adam is not None:
             self.adam.zero_grad(set_to_none=set_to_none)
 
+    @torch.no_grad()
+    def _apply_muon_clip(self):
+        """Kimi-style QK spectral clipping: rescale Q/K weights whose top singular value exceeds muon_clip."""
+        tau = float(self.muon_clip)
+        if tau <= 0:
+            return
+        for name, p in self._clip_params:
+            x = self._clip_vecs.get(name)
+            if x is None or x.shape != (p.size(1),) or x.device != p.device or x.dtype != p.dtype:
+                x = torch.full((p.size(1),), 1.0 / math.sqrt(p.size(1)), device=p.device, dtype=p.dtype)
+            for _ in range(self._clip_iters):
+                y = (p @ x.unsqueeze(-1)).squeeze(-1)
+                ny = y.norm()
+                if not torch.isfinite(ny) or float(ny) == 0.0:
+                    break
+                x_new = (p.T @ (y / ny).unsqueeze(-1)).squeeze(-1)
+                nx = x_new.norm()
+                if float(nx) == 0.0:
+                    break
+                x = x_new / nx
+            self._clip_vecs[name] = x.detach()
+            sigma = float((p @ x.unsqueeze(-1)).squeeze(-1).norm())
+            if sigma > tau:
+                p.mul_(tau / sigma)
+
     def step(self):
         if self.muon is not None:
             self.muon.step()
+            if self.muon_clip > 0:
+                self._apply_muon_clip()
         if self.adam is not None:
             self.adam.step()
 
@@ -326,6 +361,7 @@ class HybridMuonAdamW:
         ns_steps: int | None = None,
         polar_express: bool | None = None,
         cautious_wd: bool | None = None,
+        muon_clip: float | None = None,
     ):
         """Override Muon/AdamW hyperparameters after load_state_dict() on legacy checkpoints."""
         if self.muon is not None:
@@ -341,6 +377,8 @@ class HybridMuonAdamW:
                 g["cautious_wd"] = cautious_wd
         if cautious_wd is not None:
             self.cautious_wd = cautious_wd
+        if muon_clip is not None:
+            self.muon_clip = float(muon_clip)
 
     def load_state_dict(self, state):
         if state.get("switched", False):

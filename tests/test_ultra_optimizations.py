@@ -240,3 +240,70 @@ def test_generate_pixels_min_p_adaptive_temp_and_tte_end_to_end():
     out_tte = m.generate_pixels(px, max_new_pixels=8, temperature=0.0, tte_alpha=2.5)
     assert out_std.shape == (1, 20, 3)
     assert out_tte.shape == (1, 20, 3)
+
+
+def test_fused_chunked_ce_zloss_exact_gradients():
+    from pixel.modeling_pixel import FusedChunkedCEFn
+    import torch.nn.functional as F
+
+    torch.manual_seed(12)
+    h1 = torch.randn(384, 64, requires_grad=True)
+    w1 = torch.randn(256, 64, requires_grad=True)
+    b1 = torch.randn(256, requires_grad=True)
+    t = torch.randint(0, 256, (384,))
+    h2 = h1.detach().clone().requires_grad_(True)
+    w2 = w1.detach().clone().requires_grad_(True)
+    b2 = b1.detach().clone().requires_grad_(True)
+    z = 1e-3
+
+    logits = F.linear(h1, w1, b1)
+    loss_ref = F.cross_entropy(logits, t) + z * torch.logsumexp(logits, dim=-1).pow(2).mean()
+    loss_ref.backward()
+    loss_fused = FusedChunkedCEFn.apply(h2, w2, b2, t, 96, z)
+    loss_fused.backward()
+
+    assert abs(loss_ref.item() - loss_fused.item()) < 1e-6
+    assert (h1.grad - h2.grad).abs().max().item() < 1e-6
+    assert (w1.grad - w2.grad).abs().max().item() < 1e-5
+    assert (b1.grad - b2.grad).abs().max().item() < 1e-5
+
+
+def test_ban_nul_sampler_and_generation():
+    scores = torch.full((4, 256), -5.0)
+    scores[:, 0] = 10.0  # NUL would win argmax without the ban
+    scores[:, 65] = 5.0
+    greedy = PixelForCausalLM._sample_byte(scores, temperature=0.0, top_k=0, ban_nul=True)
+    assert (greedy != 0).all()
+    sampled = PixelForCausalLM._sample_byte(
+        scores.repeat(200, 1), temperature=1.0, top_k=0, ban_nul=True
+    )
+    assert (sampled != 0).all()
+
+    torch.manual_seed(1)
+    cfg = PixelConfig(
+        hidden_size=64, num_hidden_layers=4, num_attention_heads=4,
+        local_kernel_size=4, macro_patch=3, coarse_chunk=2, level3_chunk=1,
+    )
+    m = PixelForCausalLM(cfg).eval()
+    px = torch.randint(48, 90, (1, 12, 3), dtype=torch.float32)
+    out = m.generate_pixels(px, max_new_pixels=10, temperature=0.0, use_cache=True, ban_nul=True)
+    assert (out[:, 12:] != 0).all()
+
+
+def test_muonclip_limits_qk_spectral_norm():
+    torch.manual_seed(2)
+    cfg = PixelConfig(
+        hidden_size=64, num_hidden_layers=4, num_attention_heads=4,
+        local_kernel_size=4, macro_patch=3, coarse_chunk=2, level3_chunk=1,
+    )
+    m = PixelForCausalLM(cfg)
+    opt = HybridMuonAdamW(m, muon_lr=0.04, adam_lr=3e-3, muon_clip=0.5)
+    assert opt._clip_params, "no QK params collected for MuonClip"
+    x = torch.randint(0, 256, (2, 36, 3), dtype=torch.float32)
+    m(pixel_values=x, labels=x, chunked_loss_bytes=128).loss.backward()
+    opt.step()
+    for name, p in opt._clip_params:
+        sn = torch.linalg.matrix_norm(p.detach().float(), ord=2).item()
+        assert sn <= 0.6, f"{name} spectral norm {sn} exceeds clip tolerance"
+    opt.override_resume_hyperparams(muon_clip=0.25)
+    assert opt.muon_clip == 0.25

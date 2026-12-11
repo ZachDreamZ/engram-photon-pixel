@@ -88,6 +88,8 @@ def parse_args(argv=None):
     o.add_argument("--weight-decay", type=float, default=0.01)
     o.add_argument("--cautious-wd", action="store_true", help="Use ICLR 2026 Cautious Weight Decay (arXiv:2510.12402)")
     o.add_argument("--ns-steps", type=int, default=2, help="Polar Express orthogonalization steps (enforced on --resume too)")
+    o.add_argument("--z-loss", type=float, default=0.0, help="logsumexp^2 auxiliary loss coefficient (e.g. 1e-4)")
+    o.add_argument("--muon-clip", type=float, default=0.0, help="Kimi-style QK spectral clip threshold (0 disables)")
     o.add_argument("--lr-schedule", default="cosine", choices=["cosine", "wsd"], help="LR schedule: cosine or WSD river-valley (arXiv:2601.09000)")
     o.add_argument("--cooldown-frac", type=float, default=0.15, help="WSD 1-sqrt cooldown tail fraction (saves pre_cooldown/ checkpoint)")
     o.add_argument("--ema-decay", type=float, default=0.0, help="Post-cooldown ModelEMA decay (e.g. 0.995; 0 disables)")
@@ -147,7 +149,7 @@ def load_corpus(patterns, exts=None):
     blobs = []
     for path in resolve_paths(patterns, exts):
         with open(path, "rb") as f:
-            blob = f.read()
+            blob = f.read().replace(b"\x00", b"")  # strip NULs: prevents greedy 0x00 loops, negligible for text corpora
         if blob:
             blobs.append(blob)
     if not blobs:
@@ -399,6 +401,7 @@ def main(argv=None):
         ns_steps=args.ns_steps,
         weight_decay=args.weight_decay,
         cautious_wd=args.cautious_wd,
+        muon_clip=args.muon_clip,
     )
 
     start_step, best_val = 0, float("inf")
@@ -406,7 +409,7 @@ def main(argv=None):
         opt.load_state_dict(resume_state["optimizer"])
         # Prevent legacy checkpoints from silently overriding Polar-2 ns_steps or cautious_wd
         opt.override_resume_hyperparams(
-            ns_steps=args.ns_steps, polar_express=True, cautious_wd=args.cautious_wd
+            ns_steps=args.ns_steps, polar_express=True, cautious_wd=args.cautious_wd, muon_clip=args.muon_clip
         )
         start_step = int(resume_state["step"])
         best_val = float(resume_state.get("best_val", float("inf")))
@@ -477,7 +480,7 @@ def main(argv=None):
             x = corpus.sample(args.batch_size).to(device, non_blocking=True)
             with amp_ctx():
                 loss = model(pixel_values=x, labels=x,
-                             chunked_loss_bytes=args.chunked_loss_bytes).loss / args.grad_accum
+                             chunked_loss_bytes=args.chunked_loss_bytes, z_loss=args.z_loss).loss / args.grad_accum
             if not torch.isfinite(loss):
                 nonfinite = True
                 break

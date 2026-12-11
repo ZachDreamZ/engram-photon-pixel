@@ -330,21 +330,25 @@ class FusedChunkedCEFn(torch.autograd.Function):
     """Exact single-pass pure-PyTorch chunked cross-entropy (1.26x faster than checkpoint(), zero [N,256] VRAM)."""
 
     @staticmethod
-    def forward(ctx, flat_h, weight, bias, flat_t, chunk_bytes):
+    def forward(ctx, flat_h, weight, bias, flat_t, chunk_bytes, z_loss=0.0):
         n = flat_h.size(0)
         total_loss = flat_h.new_zeros(())
         for s in range(0, n, chunk_bytes):
             e = min(n, s + chunk_bytes)
             logits = F.linear(flat_h[s:e], weight, bias)
             total_loss = total_loss + F.cross_entropy(logits, flat_t[s:e], reduction="sum")
+            if z_loss:
+                total_loss = total_loss + z_loss * torch.logsumexp(logits, dim=-1).pow(2).sum()
         ctx.save_for_backward(flat_h, weight, bias, flat_t)
         ctx.chunk_bytes = chunk_bytes
+        ctx.z_loss = float(z_loss)
         return total_loss / n
 
     @staticmethod
     def backward(ctx, grad_out):
         flat_h, weight, bias, flat_t = ctx.saved_tensors
         chunk_bytes = ctx.chunk_bytes
+        z_loss = getattr(ctx, "z_loss", 0.0)
         n = flat_h.size(0)
         scale = grad_out / n
         grad_h = torch.empty_like(flat_h) if ctx.needs_input_grad[0] else None
@@ -357,15 +361,19 @@ class FusedChunkedCEFn(torch.autograd.Function):
             tc = flat_t[s:e]
             logits = F.linear(hc, weight, bias)
             probs = torch.softmax(logits, dim=-1)
+            dlogits = None
+            if z_loss:
+                lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+                dlogits = probs * (2.0 * z_loss * lse * scale)
             probs[torch.arange(e - s, device=tc.device), tc] -= 1.0
-            dlogits = probs * scale
+            dlogits = probs * scale if dlogits is None else dlogits + probs * scale
             if grad_h is not None:
                 grad_h[s:e] = dlogits @ weight
             if grad_w is not None:
                 grad_w.addmm_(dlogits.t(), hc)
             if grad_b is not None:
                 grad_b.add_(dlogits.sum(dim=0))
-        return grad_h, grad_w, grad_b, None, None
+        return grad_h, grad_w, grad_b, None, None, None
 
 
 class SinkhornCoarseMHC(nn.Module):
@@ -729,21 +737,20 @@ class PixelForCausalLM(PixelPreTrainedModel):
         fused = self._fuse_hidden(u, l_prev, slot_indices, ng_prev)
         return F.linear(fused, self.byte_embed.weight, self.out_bias)
 
-    def _chunked_cross_entropy(self, fused, targets, chunk_bytes):
+    def _chunked_cross_entropy(self, fused, targets, chunk_bytes, z_loss=0.0):
         """Exact single-pass pure-PyTorch chunked linear + CE (1.26x faster than checkpoint(), zero [N,256] VRAM)."""
         flat_h = fused.reshape(-1, fused.size(-1))
         flat_t = targets.reshape(-1)
         if flat_h.requires_grad or self.byte_embed.weight.requires_grad:
-            return FusedChunkedCEFn.apply(flat_h, self.byte_embed.weight, self.out_bias, flat_t, chunk_bytes)
+            return FusedChunkedCEFn.apply(flat_h, self.byte_embed.weight, self.out_bias, flat_t, chunk_bytes, float(z_loss))
         total_n = flat_t.numel()
         loss_acc = flat_h.new_zeros(())
         for start in range(0, total_n, chunk_bytes):
             end = min(total_n, start + chunk_bytes)
-            loss_acc = loss_acc + F.cross_entropy(
-                F.linear(flat_h[start:end], self.byte_embed.weight, self.out_bias),
-                flat_t[start:end],
-                reduction="sum",
-            )
+            _logits = F.linear(flat_h[start:end], self.byte_embed.weight, self.out_bias)
+            loss_acc = loss_acc + F.cross_entropy(_logits, flat_t[start:end], reduction="sum")
+            if z_loss:
+                loss_acc = loss_acc + float(z_loss) * torch.logsumexp(_logits, dim=-1).pow(2).sum()
         return loss_acc / total_n
 
     def _run_coarse(self, c, past_kvs=None, kv_quant="none"):
@@ -865,7 +872,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         logits_last = self._fuse_and_project(u_aligned[:, -1:], l_last, slot_all[-1:], ng_last)
         return torch.cat([logits_hist, logits_last], dim=1) if logits_hist is not None else logits_last
 
-    def forward(self, pixel_values=None, labels=None, chunked_loss_bytes: int = 0, **kwargs):
+    def forward(self, pixel_values=None, labels=None, chunked_loss_bytes: int = 0, z_loss: float = 0.0, **kwargs):
         if pixel_values is None or pixel_values.ndim != 3 or pixel_values.shape[-1] != 3:
             raise ValueError("pixel_values must be [B,T,3]")
         b, t, _ = pixel_values.shape
@@ -888,7 +895,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 fused_hist = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True)
                 if t > 1 and fused_hist is not None:
                     targets = labels[:, 1:].round().clamp(0, 255).long()
-                    loss = self._chunked_cross_entropy(fused_hist, targets, chunked_loss_bytes)
+                    loss = self._chunked_cross_entropy(fused_hist, targets, chunked_loss_bytes, z_loss=z_loss)
                 else:
                     loss = pixel_values.sum() * 0.0
                 return CausalLMOutput(loss=loss, logits=None)
@@ -901,12 +908,17 @@ class PixelForCausalLM(PixelPreTrainedModel):
             if t > 1:
                 targets = labels[:, 1:].round().clamp(0, 255).long().reshape(-1)
                 loss = F.cross_entropy(logits[:, :-1].reshape(-1, 256), targets)
+                if z_loss:
+                    loss = loss + float(z_loss) * torch.logsumexp(logits[:, :-1].reshape(-1, 256), dim=-1).pow(2).mean()
             else:
                 loss = logits.sum() * 0.0
         return CausalLMOutput(loss=loss, logits=logits)
 
     @staticmethod
-    def _sample_byte(scores, temperature, top_k, min_p=0.0, adaptive_temp=False):
+    def _sample_byte(scores, temperature, top_k, min_p=0.0, adaptive_temp=False, ban_nul=False):
+        if ban_nul:
+            scores = scores.clone()
+            scores[..., 0] = float("-inf")
         if temperature <= 1e-5:
             return scores.argmax(-1)
         t_eff = temperature
@@ -982,7 +994,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return logits, l_seq[0], bufs_cat
 
     @torch.no_grad()
-    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0):
+    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False):
         """Bit-exact O(1)-local + L/18 (2-level) or L/36 (3-level) KV-cached autoregressive generation."""
         b, t0, _ = out.shape
         mp, c2, c3 = self.macro_patch, self.coarse_chunk, self.level3_chunk
@@ -1081,7 +1093,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         else:
             u_cur = l_all.new_zeros((b, mp, 3, d))
 
-        use_spec = bool(speculative and b == 1 and min_p <= 0.0 and not adaptive_temp and tte_alpha <= 0.0)
+        use_spec = bool(speculative and b == 1 and min_p <= 0.0 and not adaptive_temp and tte_alpha <= 0.0 and not ban_nul)
         suffix_idx = _SuffixIndex(flat_b[0].tolist()) if use_spec else None
         tte_mem = None
         tte_hist = None
@@ -1133,7 +1145,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                                     bonus = draft[j]
                                 break
                     if bonus is None:
-                        bonus = int(self._sample_byte(logits_v[L : L + 1], temperature, top_k).item())
+                        bonus = int(self._sample_byte(logits_v[L : L + 1], temperature, top_k, ban_nul=ban_nul).item())
 
                     emitted = draft[:n_acc] + [bonus]
                     suffix_idx.extend(emitted)
@@ -1228,7 +1240,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 scores = F.linear(fused[:, 0, 0, :], self.byte_embed.weight, self.out_bias)
                 if tte_mem is not None:
                     scores = tte_mem.bias_logits(tte_hist, scores)
-                tok = self._sample_byte(scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp)
+                tok = self._sample_byte(scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
                 if tte_mem is not None:
                     b_val = int(tok[0].item())
                     surp = -float(F.log_softmax(scores[0], dim=-1)[b_val].item())
@@ -1292,27 +1304,27 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return torch.cat([out, torch.stack(generated, dim=1)], dim=1)
 
     @torch.no_grad()
-    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0):
+    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False):
         self.eval()
         out = pixel_values.unsqueeze(0) if pixel_values.ndim == 2 else pixel_values.clone()
         b = out.size(0)
         max_ctx = self.config.max_position_embeddings
 
         if use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2 and out.size(1) >= 1:
-            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha)
+            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul)
 
         for _ in range(max_new_pixels):
             if self.architecture == "legacy":
                 scores = self(pixel_values=out[:, -max_ctx:]).logits[:, -1]
                 nxt = torch.stack(
-                    [self._sample_byte(scores[:, c], temperature, top_k) for c in range(3)],
+                    [self._sample_byte(scores[:, c], temperature, top_k, ban_nul=ban_nul) for c in range(3)],
                     dim=-1,
                 ).unsqueeze(1)
                 out = torch.cat((out, nxt.to(out.dtype)), dim=1)
             else:
                 ctx = out[:, -max_ctx:]
                 r_scores = self(pixel_values=ctx).logits[:, -1, 0]
-                r_byte = self._sample_byte(r_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp)
+                r_byte = self._sample_byte(r_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
 
                 nxt = torch.zeros((b, 1, 3), dtype=out.dtype, device=out.device)
                 nxt[:, 0, 0] = r_byte.to(out.dtype)
@@ -1321,19 +1333,19 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 for c in (1, 2):
                     ctx = out[:, -max_ctx:]
                     c_scores = self(pixel_values=ctx).logits[:, -2, c]
-                    c_byte = self._sample_byte(c_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp)
+                    c_byte = self._sample_byte(c_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
                     out[:, -1, c] = c_byte.to(out.dtype)
         return out
 
     @torch.no_grad()
-    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0):
+    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=True):
         from .encoding import encode_text, decode_pixels
 
         prefix = encode_text(prompt).float().unsqueeze(0).to(next(self.parameters()).device)
         return decode_pixels(
             self.generate_pixels(
                 prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant,
-                speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha,
+                speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul,
             )[0],
             errors="replace",
         )
