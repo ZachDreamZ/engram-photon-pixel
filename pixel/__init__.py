@@ -5,6 +5,17 @@ from .data import TextDataset, PixelDataCollator
 from .trainer import PixelTrainer, register_auto_classes
 from .optim import Muon, PortableAdamW, HybridMuonAdamW, WSDScheduler, ModelEMA, zeropower_via_newtonschulz, zeropower_via_polar_express
 from .runtime import detect_device, get_amp_config, quantize_int8_dynamic, preset_config, estimate_num_params
+from .tsuki import (
+    DreamEpisode,
+    TsukiConfig,
+    DreamReport,
+    TsukiDreamer,
+    TsukiOverlayStore,
+    build_canary_nullspace,
+    merge_overlay,
+    unmerge_overlay,
+    stack_overlays,
+)
 
 __all__ = [
     "PixelConfig",
@@ -33,4 +44,13 @@ __all__ = [
     "quantize_int8_dynamic",
     "preset_config",
     "estimate_num_params",
+    "DreamEpisode",
+    "TsukiConfig",
+    "DreamReport",
+    "TsukiDreamer",
+    "TsukiOverlayStore",
+    "build_canary_nullspace",
+    "merge_overlay",
+    "unmerge_overlay",
+    "stack_overlays",
 ]
