@@ -764,6 +764,15 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 self.ngpt_coarse = bool(getattr(config, 'ngpt_coarse', False))
                 self.coarse_swa_window = int(getattr(config, 'coarse_swa_window', 0))
                 self.dms_kv = bool(getattr(config, 'dms_kv', False))
+                self.coarse_adaptive_halt = bool(getattr(config, 'coarse_adaptive_halt', False))
+                self.coarse_halt_threshold = float(getattr(config, 'coarse_halt_threshold', 0.99))
+                self.coarse_ponder_weight = float(getattr(config, 'coarse_ponder_weight', 0.01))
+                self._last_ponder_loss = None
+                self._last_mean_loops = float(self.coarse_loops)
+                if self.coarse_adaptive_halt:
+                    self.loop_halt_head = nn.Linear(h, 1, bias=True)
+                    nn.init.zeros_(self.loop_halt_head.weight)
+                    nn.init.constant_(self.loop_halt_head.bias, -1.0)
                 self.coarse_blocks = nn.ModuleList([
                     HyperPixelBlock(
                         config,
@@ -905,18 +914,30 @@ class PixelForCausalLM(PixelPreTrainedModel):
     def _run_coarse(self, c, past_kvs=None, kv_quant="none", num_loops=None, pos_offset=None):
         k_loops = getattr(self, "coarse_loops", 1) if num_loops is None else int(num_loops)
         has_elr = hasattr(self, "loop_step_embed")
+        self._last_ponder_loss = None
+        self._last_mean_loops = float(k_loops)
         if k_loops <= 1 and not has_elr:
             out, new_kvs = self._run_coarse_once(c, past_kvs=past_kvs, kv_quant=kv_quant, commit_kv=True, pos_offset=pos_offset)
             return self.coarse_norm(out), new_kvs
 
         ngpt = getattr(self, "ngpt_coarse", False)
         last_loop_kv = getattr(self, "last_loop_kv", True)
+        use_halt = bool(getattr(self, "coarse_adaptive_halt", False)) and hasattr(self, "loop_halt_head") and k_loops > 1
+        thresh = float(getattr(self, "coarse_halt_threshold", 0.99))
+
         u_in = F.normalize(c, dim=-1, eps=1e-6) if ngpt else c
         state = u_in
         max_l = getattr(self, "coarse_max_loops", max(4, k_loops))
         budget_emb = self.loop_budget_embed.weight[min(k_loops, max_l)].view(1, 1, -1) if has_elr else None
         per_loop_kvs = [] if (not last_loop_kv and (past_kvs is not None or not self.training)) else None
         final_kvs = None
+
+        if use_halt:
+            bsz, tc, _ = state.shape
+            cum_p = torch.zeros((bsz, tc, 1), device=state.device, dtype=torch.float32)
+            remain = torch.ones((bsz, tc, 1), device=state.device, dtype=torch.float32)
+            n_updates = torch.zeros((bsz, tc, 1), device=state.device, dtype=torch.float32)
+            acc_state = torch.zeros_like(state, dtype=torch.float32)
 
         for loop_i in range(k_loops):
             if has_elr:
@@ -931,7 +952,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
 
             if last_loop_kv:
                 loop_past = past_kvs
-                commit = (loop_i == k_loops - 1)
+                commit = (loop_i == k_loops - 1) or (use_halt and not self.training)
             else:
                 loop_past = None if past_kvs is None else past_kvs[loop_i]
                 commit = True
@@ -944,6 +965,27 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     final_kvs = l_kvs
             elif per_loop_kvs is not None:
                 per_loop_kvs.append(l_kvs)
+
+            if use_halt:
+                p_halt = torch.sigmoid(self.loop_halt_head(state.float()))
+                still_running = (cum_p < thresh).float()
+                if loop_i == k_loops - 1:
+                    w = remain
+                else:
+                    newly_halted = ((cum_p + p_halt) >= thresh).float() * still_running
+                    w = newly_halted * remain + (still_running - newly_halted) * p_halt
+                acc_state = acc_state + w * state.float()
+                cum_p = cum_p + w
+                remain = (1.0 - cum_p).clamp_min(0.0)
+                n_updates = n_updates + still_running
+                if (not self.training) and (past_kvs is None) and bool((cum_p >= thresh).all().item()):
+                    break
+
+        if use_halt:
+            self._last_mean_loops = float(n_updates.mean().item())
+            if self.training:
+                self._last_ponder_loss = (n_updates + remain).mean()
+            state = acc_state.to(state.dtype)
 
         out_kvs = final_kvs if last_loop_kv else per_loop_kvs
         return self.coarse_norm(state), out_kvs
@@ -1045,6 +1087,15 @@ class PixelForCausalLM(PixelPreTrainedModel):
             return None
         return float(dms_weight) * torch.stack(losses).mean()
 
+    def _collect_ponder_aux_loss(self):
+        if not getattr(self, "coarse_adaptive_halt", False) or not self.training:
+            return None
+        w = float(getattr(self, "coarse_ponder_weight", 0.01))
+        pl = getattr(self, "_last_ponder_loss", None)
+        if w <= 0.0 or pl is None:
+            return None
+        return w * pl
+
     def _compute_mtp_loss(self, fused_hist, targets_3d, chunk_bytes: int = 0, mtp_weight: float = 0.2):
         horizon = getattr(self, "mtp_horizon", 0)
         if horizon <= 0 or fused_hist is None:
@@ -1133,6 +1184,9 @@ class PixelForCausalLM(PixelPreTrainedModel):
         dms_loss = self._collect_dms_aux_loss(dms_weight=dms_weight)
         if dms_loss is not None:
             loss = loss + dms_loss
+        ponder_loss = self._collect_ponder_aux_loss()
+        if ponder_loss is not None:
+            loss = loss + ponder_loss
         return loss
 
     def forward(
@@ -1175,6 +1229,9 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     dms_loss = self._collect_dms_aux_loss(dms_weight=dms_weight)
                     if dms_loss is not None:
                         loss = loss + dms_loss
+                    ponder_loss = self._collect_ponder_aux_loss()
+                    if ponder_loss is not None:
+                        loss = loss + ponder_loss
                 else:
                     loss = pixel_values.sum() * 0.0
                 return CausalLMOutput(loss=loss, logits=None)
@@ -1201,6 +1258,9 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     dms_loss = self._collect_dms_aux_loss(dms_weight=dms_weight)
                     if dms_loss is not None:
                         loss = loss + dms_loss
+                    ponder_loss = self._collect_ponder_aux_loss()
+                    if ponder_loss is not None:
+                        loss = loss + ponder_loss
             else:
                 loss = logits.sum() * 0.0
         return CausalLMOutput(loss=loss, logits=logits)
