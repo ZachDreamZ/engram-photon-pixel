@@ -70,7 +70,7 @@ def parse_args(argv=None):
 
     m = p.add_argument_group("model")
     m.add_argument("--preset", default="l72",
-                   choices=["l72", "l48", "l36", "l18", "l72_loop", "l36_loop", "300m_loop", "3b_loop"],
+                   choices=["l72", "l48", "l36", "l18", "l72_loop", "l36_loop", "50m_loop", "100m_loop", "300m_loop", "3b_loop"],
                    help="verified KV-cache / HyperPixel-Loop preset")
     m.add_argument("--hidden-size", type=int, default=384)
     m.add_argument("--layers", type=int, default=6)
@@ -100,6 +100,8 @@ def parse_args(argv=None):
                    help="enable Kimi LR-AttnRes across coarse layers (recommended for L>=12)")
     m.add_argument("--no-last-loop-kv", action="store_true",
                    help="use per-loop KV cache instead of flat 1x last-loop KV caching")
+    m.add_argument("--adaptive-halt", action="store_true",
+                   help="enable ACT per-chunk adaptive halting controller on coarse loops")
 
     o = p.add_argument_group("optimization")
     o.add_argument("--steps", type=int, default=2000, help="optimizer steps")
@@ -244,7 +246,7 @@ def preset_granularity(cfg):
 
 
 def build_config(args):
-    is_sized_preset = args.preset.lower() in ("300m_loop", "3b_loop")
+    is_sized_preset = args.preset.lower() in ("50m_loop", "100m_loop", "300m_loop", "3b_loop")
     overrides = {}
     if not is_sized_preset or args.hidden_size != 384:
         overrides["hidden_size"] = args.hidden_size
@@ -277,6 +279,8 @@ def build_config(args):
         overrides["coarse_attn_res"] = True
     if getattr(args, "no_last_loop_kv", False):
         overrides["last_loop_kv"] = False
+    if getattr(args, "adaptive_halt", False):
+        overrides["coarse_adaptive_halt"] = True
     cfg = preset_config(args.preset, **overrides)
     gran = preset_granularity(cfg)
     ctx = (args.ctx // gran) * gran
