@@ -105,6 +105,8 @@ def preset_config(preset: str = "l72", **overrides) -> PixelConfig:
       - 'l18'       : 288x smaller KV-cache (2-level hierarchy)
       - 'l72_loop'  : L/72 + Elastic Latent Recurrence (ELR) + nGPT + Last-Loop KV + DMS + MTP
       - 'l36_loop'  : L/36 + Elastic Latent Recurrence (ELR) + nGPT + Last-Loop KV + DMS + MTP
+      - '50m_loop'  : ~50.1M HyperPixel-Loop fast-iteration preset (RX 590 / T4 friendly, head_dim=64)
+      - '100m_loop' : ~99.5M HyperPixel-Loop matched-compute research preset (L/36, 3:1 SWA, mHC, AttnRes)
       - '300m_loop' : ~322M HyperPixel-Loop cloud-validation preset (L/36, 3:1 SWA:Full, mHC, AttnRes)
       - '3b_loop'   : ~2.99B HyperPixel-Loop frontier preset (1.07B O(1) Engram + 13L looped coarse + 12L fine)
     """
@@ -123,6 +125,22 @@ def preset_config(preset: str = "l72", **overrides) -> PixelConfig:
             macro_patch=3, coarse_chunk=2, level3_chunk=2, num_key_value_heads=1, share_kv=True,
             skip_ngram=True, engram_gate=True, coarse_loops=2, coarse_max_loops=4,
             last_loop_kv=True, ngpt_coarse=True, dms_kv=True, mtp_horizon=2,
+        ),
+        "50m_loop": dict(
+            macro_patch=3, coarse_chunk=2, level3_chunk=2,
+            hidden_size=512, num_hidden_layers=10, num_attention_heads=8, num_key_value_heads=2,
+            intermediate_size=1536, local_hidden_size=256, local_num_layers=2,
+            ngram_table_size=32768, skip_ngram=True, engram_gate=True,
+            coarse_loops=2, coarse_max_loops=4, last_loop_kv=True, ngpt_coarse=True,
+            coarse_swa_window=64, dms_kv=True, coarse_mhc=True, coarse_attn_res=True, mtp_horizon=2,
+        ),
+        "100m_loop": dict(
+            macro_patch=3, coarse_chunk=2, level3_chunk=2,
+            hidden_size=640, num_hidden_layers=12, num_attention_heads=10, num_key_value_heads=2,
+            intermediate_size=1920, local_hidden_size=384, local_num_layers=2,
+            ngram_table_size=49152, skip_ngram=True, engram_gate=True,
+            coarse_loops=2, coarse_max_loops=4, last_loop_kv=True, ngpt_coarse=True,
+            coarse_swa_window=64, dms_kv=True, coarse_mhc=True, coarse_attn_res=True, mtp_horizon=2,
         ),
         "300m_loop": dict(
             macro_patch=3, coarse_chunk=2, level3_chunk=2,

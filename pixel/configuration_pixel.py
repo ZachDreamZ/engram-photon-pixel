@@ -46,6 +46,9 @@ class PixelConfig(PretrainedConfig):
         dms_kv=False,
         dms_window=16,
         mtp_horizon=0,
+        coarse_adaptive_halt=False,
+        coarse_halt_threshold=0.99,
+        coarse_ponder_weight=0.01,
         **kwargs,
     ):
         if channels != 3:
@@ -124,4 +127,7 @@ class PixelConfig(PretrainedConfig):
         self.dms_kv = dms_kv
         self.dms_window = dms_window
         self.mtp_horizon = mtp_horizon
+        self.coarse_adaptive_halt = bool(coarse_adaptive_halt)
+        self.coarse_halt_threshold = float(coarse_halt_threshold)
+        self.coarse_ponder_weight = float(coarse_ponder_weight)
         super().__init__(**kwargs)

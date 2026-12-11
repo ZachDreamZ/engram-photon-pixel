@@ -1,0 +1,120 @@
+"""Tests for 50m_loop/100m_loop presets, adaptive per-chunk halting, and eval_benchmark.py."""
+
+import tempfile
+from pathlib import Path
+
+import torch
+
+from eval_benchmark import (
+    evaluate_checkpoint,
+    format_ablation_markdown,
+    format_needle_markdown,
+    make_eval_batches,
+    run_matched_ablation,
+    run_phase_shift_needle_probe,
+)
+from pixel import PixelForCausalLM, estimate_num_params, preset_config
+
+
+def test_50m_and_100m_loop_presets_exact_param_counts():
+    c50 = preset_config("50m_loop")
+    n50 = estimate_num_params(c50)
+    assert 48_000_000 <= n50 <= 52_000_000, f"50m_loop out of band: {n50:,}"
+    assert c50.hidden_size % c50.num_attention_heads == 0
+    assert (c50.hidden_size // c50.num_attention_heads) == 64
+
+    c100 = preset_config("100m_loop")
+    n100 = estimate_num_params(c100)
+    assert 96_000_000 <= n100 <= 104_000_000, f"100m_loop out of band: {n100:,}"
+    assert c100.hidden_size % c100.num_attention_heads == 0
+    assert (c100.hidden_size // c100.num_attention_heads) == 64
+
+
+def test_adaptive_per_chunk_halting_grad_flow_and_early_exit():
+    torch.manual_seed(0)
+    cfg = preset_config(
+        "l36_loop",
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        intermediate_size=192,
+        coarse_loops=4,
+        coarse_max_loops=4,
+        coarse_adaptive_halt=True,
+        coarse_halt_threshold=0.95,
+        coarse_ponder_weight=0.02,
+    )
+    model = PixelForCausalLM(cfg).train()
+    px = torch.rand(2, 48, 3)  # 144 bytes
+
+    # 1. Training: ponder aux loss + gradient flow into loop_halt_head
+    loss = model(pixel_values=px, labels=px, num_loops=4).loss
+    assert torch.isfinite(loss)
+    assert model._last_ponder_loss is not None and model._last_ponder_loss.item() > 0.0
+    loss.backward()
+    assert model.loop_halt_head.weight.grad is not None
+    assert model.loop_halt_head.bias.grad is not None
+
+    # 2. Inference early-exit: when halt bias is high (+6.0 -> sigmoid ~0.9975 >= 0.95), exits at loop 1!
+    model.eval()
+    with torch.no_grad():
+        model.loop_halt_head.bias.fill_(6.0)
+        _ = model(pixel_values=px, num_loops=4)
+        assert model._last_mean_loops == 1.0, f"expected early exit at 1.0 loop, got {model._last_mean_loops}"
+
+
+def test_eval_benchmark_checkpoint_ablation_and_phase_shift_needle():
+    corpus = (
+        "def fib(n: int) -> int:\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\n"
+        "def safe_div(a: float, b: float) -> float:\n    return 0.0 if b == 0 else a / b\n\n"
+    ) * 40
+    raw = corpus.encode("utf-8")
+
+    # 1. Test matched ablation end-to-end
+    rep = run_matched_ablation(
+        raw,
+        device=torch.device("cpu"),
+        backend="cpu",
+        preset="l36_loop",
+        hidden_size=64,
+        layers=4,
+        heads=4,
+        ctx_bytes=72,
+        batch_size=2,
+        steps=4,
+        lr=1e-3,
+        eval_loops=[1, 2],
+        seed=42,
+    )
+    assert "hyperpixel_flat" in rep["variants"]
+    assert "hyperpixel_loop" in rep["variants"]
+    assert len(rep["variants"]["hyperpixel_loop"]["eval"]) == 2
+    md = format_ablation_markdown(rep)
+    assert "hyperpixel_loop" in md and "Val BPB" in md
+
+    # 2. Test checkpoint eval + phase-shift needle probe
+    cfg = preset_config("l36_loop", hidden_size=64, num_hidden_layers=4, num_attention_heads=4, intermediate_size=192)
+    model = PixelForCausalLM(cfg).eval()
+    with tempfile.TemporaryDirectory() as td:
+        ckpt = Path(td) / "ckpt"
+        model.save_pretrained(ckpt)
+        reloaded = PixelForCausalLM.from_pretrained(ckpt).eval()
+        batches = make_eval_batches(raw, ctx_bytes=72, batch_size=2, max_chunks=4)
+        rows = evaluate_checkpoint(reloaded, batches, torch.device("cpu"), "cpu", loop_counts=[1, 2, 4])
+        assert [r["loops"] for r in rows] == [1, 2, 4]
+        for r in rows:
+            assert r["bpb"] > 0.0 and r["throughput_kb_s"] > 0.0 and r["mean_loops"] >= 1.0
+
+        nrep = run_phase_shift_needle_probe(
+            reloaded,
+            torch.device("cpu"),
+            "cpu",
+            num_loops=2,
+            haystack_bytes=108,
+            offsets=[0, 1, 2, 3],
+            needles=["48291", "73904"],
+        )
+        assert len(nrep["rows"]) == 4
+        assert "max_phase_gap_bpb" in nrep
+        nmd = format_needle_markdown(nrep)
+        assert "Phase-Shift Needle" in nmd
