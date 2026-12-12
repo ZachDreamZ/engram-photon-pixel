@@ -82,13 +82,13 @@ def make_eval_batches(
         n_chunks = min(n_chunks, max_chunks)
     if n_chunks == 0:
         padded = raw_bytes + (b"\x00" * (ctx_bytes - len(raw_bytes)))
-        arr = torch.tensor(list(padded), dtype=torch.float32).view(1, ctx_bytes // 3, 3) / 255.0
+        arr = torch.tensor(list(padded), dtype=torch.float32).view(1, ctx_bytes // 3, 3)
         return [arr]
 
     seqs = []
     for i in range(n_chunks):
         sl = raw_bytes[i * ctx_bytes : (i + 1) * ctx_bytes]
-        seqs.append(torch.tensor(list(sl), dtype=torch.float32).view(ctx_bytes // 3, 3) / 255.0)
+        seqs.append(torch.tensor(list(sl), dtype=torch.float32).view(ctx_bytes // 3, 3))
 
     batches = []
     bs = max(1, int(batch_size))
@@ -130,9 +130,9 @@ def evaluate_checkpoint(
                 with amp_ctx():
                     logits = model(pixel_values=px, num_loops=k).logits
                 mean_loops_acc += float(getattr(model, "_last_mean_loops", k)) * bsz
-                logits_f = logits.float().reshape(bsz, -1, 256)[:, :-1]
-                tgt = (px * 255.0).round().clamp(0, 255).long().reshape(bsz, -1)[:, 1:]
-                nll_sum = F.cross_entropy(logits_f.reshape(-1, 256), tgt.reshape(-1), reduction="sum").item()
+                logits_f = logits[:, :-1].float().reshape(-1, 256)
+                tgt = px[:, 1:].round().clamp(0, 255).long().reshape(-1)
+                nll_sum = F.cross_entropy(logits_f, tgt, reduction="sum").item()
                 total_nll += nll_sum
                 total_bytes += tgt.numel()
                 total_seqs += bsz
@@ -207,15 +207,15 @@ def run_phase_shift_needle_probe(
                 ans_start = len(prefix) + len(fact) + len(body) + len(query)
                 ans_end = ans_start + len(ans)
 
-                px = torch.tensor(list(full_p), dtype=torch.float32, device=device).view(1, -1, 3) / 255.0
+                px = torch.tensor(list(full_p), dtype=torch.float32, device=device).view(1, -1, 3)
                 with amp_ctx():
                     logits = model(pixel_values=px, num_loops=num_loops).logits
-                logits_f = logits.float().reshape(1, -1, 256)[:, :-1]
-                tgt = (px * 255.0).round().clamp(0, 255).long().reshape(1, -1)[:, 1:]
+                logits_f = logits[:, :-1].float().reshape(1, -1, 256)
+                tgt = px[:, 1:].round().clamp(0, 255).long().reshape(1, -1)
 
-                # Position i in logits predicts byte i+1, so answer byte `ans_start` is at index `ans_start - 1`
-                sl_logits = logits_f[0, ans_start - 1 : ans_end - 1]
-                sl_tgt = tgt[0, ans_start - 1 : ans_end - 1]
+                # Pixel p-1 predicts pixel p (bytes 3p..3p+2), so byte j >= 3 is at index j - 3
+                sl_logits = logits_f[0, ans_start - 3 : ans_end - 3]
+                sl_tgt = tgt[0, ans_start - 3 : ans_end - 3]
                 total_nll += F.cross_entropy(sl_logits, sl_tgt, reduction="sum").item()
                 total_correct += int((sl_logits.argmax(dim=-1) == sl_tgt).sum().item())
                 total_needle_bytes += sl_tgt.numel()

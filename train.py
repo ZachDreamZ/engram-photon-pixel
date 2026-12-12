@@ -423,8 +423,12 @@ def main(argv=None):
         torch.set_num_threads(args.threads)
 
     device, backend = detect_device(None if args.device == "auto" else args.device)
-    base_ctx, _, base_dtype = get_amp_config(device, backend)
+    base_ctx, base_scaler, base_dtype = get_amp_config(device, backend)
     amp_ctx, amp_dtype = amp_context(device, backend, args.dtype, base_ctx, base_dtype)
+    if amp_dtype is torch.float16 and backend in ("cuda", "rocm"):
+        scaler = base_scaler if base_scaler is not None else torch.amp.GradScaler("cuda")
+    else:
+        scaler = None
 
     resume_state = None
     if args.resume:
@@ -547,7 +551,7 @@ def main(argv=None):
             if not torch.isfinite(loss):
                 nonfinite = True
                 break
-            loss.backward()
+            (scaler.scale(loss) if scaler is not None else loss).backward()
             step_loss += float(loss.detach())
         step_lr = opt.adam.param_groups[0]["lr"] if opt.adam is not None else opt.muon_lr
 
@@ -556,13 +560,31 @@ def main(argv=None):
             print(f"[train] step {step}: non-finite loss, skipped")
             continue
 
+        if scaler is not None:
+            if opt.muon is not None:
+                scaler.unscale_(opt.muon)
+            if opt.adam is not None:
+                scaler.unscale_(opt.adam)
+
         if args.grad_clip > 0:
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             if not torch.isfinite(grad_norm):
                 opt.zero_grad(set_to_none=True)
+                if scaler is not None:
+                    scaler.update()
                 print(f"[train] step {step}: non-finite grad_norm ({float(grad_norm)}), skipped")
                 continue
-        opt.step()
+
+        if scaler is not None:
+            if opt.muon is not None:
+                scaler.step(opt.muon)
+                if opt.muon_clip > 0:
+                    opt._apply_muon_clip()
+            if opt.adam is not None:
+                scaler.step(opt.adam)
+            scaler.update()
+        else:
+            opt.step()
         if args.ema_decay > 0.0 and step >= ema_start:
             if ema is None:
                 ema = ModelEMA(model, decay=args.ema_decay)
