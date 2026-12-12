@@ -81,6 +81,11 @@ class PixelConfig(PretrainedConfig):
         dflash_dim=256,
         dflash_layers=2,
         dflash_block_size=8,
+        gated_attn=False,
+        value_residual=False,
+        canon_layers=False,
+        ouro_loop_loss=False,
+        ouro_kl_weight=0.02,
         **kwargs,
     ):
         if channels != 3:
@@ -194,4 +199,9 @@ class PixelConfig(PretrainedConfig):
         self.dflash_dim = int(dflash_dim)
         self.dflash_layers = int(dflash_layers)
         self.dflash_block_size = int(dflash_block_size)
+        self.gated_attn = bool(gated_attn)
+        self.value_residual = bool(value_residual)
+        self.canon_layers = bool(canon_layers)
+        self.ouro_loop_loss = bool(ouro_loop_loss)
+        self.ouro_kl_weight = float(ouro_kl_weight)
         super().__init__(**kwargs)

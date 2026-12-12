@@ -107,9 +107,12 @@ def preset_config(preset: str = "l72", **overrides) -> PixelConfig:
       - 'l36_loop'  : L/36 + Elastic Latent Recurrence (ELR) + nGPT + Last-Loop KV + DMS + MTP
       - '50m_loop'  : ~50.1M HyperPixel-Loop fast-iteration preset (RX 590 / T4 friendly, head_dim=64)
       - '50m_l18'   : ~50M HyperPixel-Loop 2-level L/18 preset (2x finer attention + adaptive salience pooling)
+      - '50m_moe_254k': ~65.2M total (~53.4M active) LatentMoE (8x top-2) + 254k-byte RoPE-500k + DFlash-2 preset (2x T4 / RX 590 friendly)
       - '50m_l12'   : ~50M HyperPixel-Loop 2-level L/12 preset (3x finer attention + adaptive salience pooling)
       - '100m_loop' : ~99.5M HyperPixel-Loop matched-compute research preset (L/36, 3:1 SWA, mHC, AttnRes)
       - '300m_loop' : ~322M HyperPixel-Loop cloud-validation preset (L/36, 3:1 SWA:Full, mHC, AttnRes)
+      - '300m_moe_254k': ~334.5M total (~101.8M active matmul + 100.7M O(1) Engram) 8x top-2 LatentMoE + 254k-byte RoPE-500k + DFlash-2 (max safe 2x T4 preset)
+      - '300m_v4_moe_254k': ~334.8M HyperPixel-v4 flagship (Ouro 3-loop exit-gated reasoning + Canon layers + Qwen Gated Attention + ResFormer V1 + 8x top-2 LatentMoE + 254k RoPE-500k + DFlash-2)
       - '3b_loop'   : ~2.99B HyperPixel-Loop frontier preset (1.07B O(1) Engram + 13L looped coarse + 12L fine)
     """
     p = preset.lower()
@@ -143,6 +146,17 @@ def preset_config(preset: str = "l72", **overrides) -> PixelConfig:
             ngram_table_size=32768, skip_ngram=True, engram_gate=True,
             coarse_loops=2, coarse_max_loops=4, last_loop_kv=True, ngpt_coarse=True,
             coarse_swa_window=64, dms_kv=True, coarse_mhc=True, coarse_attn_res=True, mtp_horizon=2,
+        ),
+        "50m_moe_254k": dict(
+            macro_patch=3, coarse_chunk=2, level3_chunk=1, adaptive_pool=True,
+            max_position_embeddings=84672, rope_theta=500000.0,
+            hidden_size=512, num_hidden_layers=10, num_attention_heads=8, num_key_value_heads=2,
+            intermediate_size=1536, local_hidden_size=256, local_num_layers=2,
+            ngram_table_size=32768, skip_ngram=True, engram_gate=True,
+            coarse_loops=2, coarse_max_loops=4, loop_rectified=True, last_loop_kv=True, ngpt_coarse=True,
+            coarse_swa_window=64, dms_kv=True, coarse_mhc=True, coarse_attn_res=True, mtp_horizon=2,
+            moe_num_experts=8, moe_top_k=2, moe_latent_dim=256, moe_expert_ffn=512, moe_shared_ffn=1024,
+            dflash_enabled=True, dflash_dim=256, dflash_layers=2, dflash_block_size=8,
         ),
         "50m_mm_254k": dict(
             macro_patch=3, coarse_chunk=2, level3_chunk=1, adaptive_pool=True,
@@ -190,6 +204,29 @@ def preset_config(preset: str = "l72", **overrides) -> PixelConfig:
             ngram_table_size=98304, skip_ngram=True, engram_gate=True,
             coarse_loops=2, coarse_max_loops=4, last_loop_kv=True, ngpt_coarse=True,
             coarse_swa_window=64, dms_kv=True, coarse_mhc=True, coarse_attn_res=True, mtp_horizon=2,
+        ),
+        "300m_moe_254k": dict(
+            macro_patch=3, coarse_chunk=2, level3_chunk=1, adaptive_pool=True,
+            max_position_embeddings=84672, rope_theta=500000.0,
+            hidden_size=1024, num_hidden_layers=14, num_attention_heads=16, num_key_value_heads=2,
+            intermediate_size=2816, local_hidden_size=512, local_num_layers=2,
+            ngram_table_size=98304, skip_ngram=True, engram_gate=True,
+            coarse_loops=2, coarse_max_loops=4, loop_rectified=True, last_loop_kv=True, ngpt_coarse=True,
+            coarse_swa_window=128, dms_kv=True, coarse_mhc=True, coarse_attn_res=True, mtp_horizon=2,
+            moe_num_experts=8, moe_top_k=2, moe_latent_dim=512, moe_expert_ffn=1024, moe_shared_ffn=1536,
+            dflash_enabled=True, dflash_dim=256, dflash_layers=2, dflash_block_size=8,
+        ),
+        "300m_v4_moe_254k": dict(
+            macro_patch=3, coarse_chunk=2, level3_chunk=1, adaptive_pool=True,
+            max_position_embeddings=84672, rope_theta=500000.0,
+            hidden_size=1024, num_hidden_layers=14, num_attention_heads=16, num_key_value_heads=2,
+            intermediate_size=2816, local_hidden_size=512, local_num_layers=2,
+            ngram_table_size=98304, skip_ngram=True, engram_gate=True,
+            coarse_loops=3, coarse_max_loops=6, loop_rectified=True, last_loop_kv=True, ngpt_coarse=True,
+            coarse_swa_window=128, dms_kv=True, coarse_mhc=True, coarse_attn_res=True, mtp_horizon=2,
+            moe_num_experts=8, moe_top_k=2, moe_latent_dim=512, moe_expert_ffn=1024, moe_shared_ffn=1536,
+            dflash_enabled=True, dflash_dim=256, dflash_layers=2, dflash_block_size=8,
+            gated_attn=True, value_residual=True, canon_layers=True, ouro_loop_loss=True, ouro_kl_weight=0.02,
         ),
         "2b_a0.6b_mm_254k": dict(
             macro_patch=3, coarse_chunk=2, level3_chunk=2, adaptive_pool=True,

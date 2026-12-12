@@ -1,5 +1,7 @@
 from .configuration_pixel import PixelConfig
 from .modeling_pixel import PixelForCausalLM, FusedChunkedCEFn, SinkhornCoarseMHC, CoarseLRAttnRes, TestTimeEngramMemory
+from .v4 import CanonLayer, install_v4_hooks
+install_v4_hooks()
 from .encoding import Text2PixelColor, PixelColor2Text, UTF8TransitionFSM, encode_text, encode_prompt_aligned, decode_pixels
 from .data import TextDataset, PixelDataCollator
 from .trainer import PixelTrainer, register_auto_classes
@@ -45,6 +47,8 @@ __all__ = [
     "SinkhornCoarseMHC",
     "CoarseLRAttnRes",
     "TestTimeEngramMemory",
+    "CanonLayer",
+    "install_v4_hooks",
     "Text2PixelColor",
     "PixelColor2Text",
     "UTF8TransitionFSM",
