@@ -6,9 +6,10 @@ Implements:
      0.0 on system/user/tool_response prompt bytes) so SFT never wastes capacity memorizing schemas.
   2. `ToolCallByteFSM`: zero-overhead byte-level finite-state machine that guarantees syntactically
      valid JSON inside `<tool_call>...</tool_call>` during autoregressive generation.
-  3. `verify_tool_call_rollout` + `DrGRPOTrainer`: ToolRL-style decomposed verifiable rewards
-     (format, tool name, arguments, irrelevance abstention) with Dr. GRPO unnormalized advantages
-     (eliminating length bloat) and frozen reference-model Schulman reverse-KL anchoring.
+  3. `verify_tool_call_rollout`, `verify_code_rollout`, `verify_tir_calc_rollout` + `DrGRPOTrainer`:
+     ToolRL-style decomposed verifiable rewards (format, tool name, arguments, irrelevance abstention,
+     Python unit tests, and exact TIR `calc` coefficient/value verification) with Dr. GRPO unnormalized
+     advantages and frozen reference-model Schulman reverse-KL anchoring.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import math
+import operator
 import os
 import re
 import subprocess
@@ -213,18 +216,71 @@ def extract_tool_calls(text: str) -> tuple[list[dict[str, Any]], int]:
     return parsed, malformed
 
 
+_SAFE_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_SAFE_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def safe_eval_calc_expr(expr: str) -> Optional[float]:
+    """AST-safe pure arithmetic evaluator for `calc` tool expressions (no `eval()`)."""
+    if not isinstance(expr, str):
+        return None
+    s = expr.strip()
+    if not s or len(s) > 128:
+        return None
+    try:
+        tree = ast.parse(s, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return float(node.value)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARYOPS:
+            return float(_SAFE_UNARYOPS[type(node.op)](_eval(node.operand)))
+        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Pow) and (abs(right) > 16.0 or abs(left) > 1e6):
+                raise ValueError("exponent out of bounds")
+            if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and abs(right) < 1e-12:
+                raise ZeroDivisionError("division by zero")
+            return float(_SAFE_BINOPS[type(node.op)](left, right))
+        raise ValueError(f"Unsupported AST node: {type(node).__name__}")
+
+    try:
+        val = _eval(tree)
+        return val if math.isfinite(val) else None
+    except Exception:
+        return None
+
+
 @dataclass
 class RLVRTask:
     prompt: str
     expected_tool: Optional[str] = None  # None => irrelevance / no-tool task
     expected_args: Optional[dict[str, Any]] = None
     max_target_bytes: int = 384
-    task_type: str = "tool"  # "tool" | "code"
+    task_type: str = "tool"  # "tool" | "code" | "tir_calc"
     test_code: Optional[str] = None
     timeout_s: float = 3.0
+    expected_value: Optional[float] = None
 
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_NUM_TOKEN_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
 
 def extract_python_code(text: str) -> str:
@@ -270,10 +326,72 @@ def verify_code_rollout(response: str, task: RLVRTask) -> float:
     return float(max(-0.5, min(1.0, reward)))
 
 
+def verify_tir_calc_rollout(response: str, task: RLVRTask) -> float:
+    """Deterministic Tool-Integrated Reasoning (`calc`) verifier in [-0.5, 1.0].
+
+    Specifically rewards exact coefficient copying from `<think>` into `<tool_call>` `calc` `"expr"`
+    and exact arithmetic evaluation matching `task.expected_value`, preventing L/18 digit copy-drift.
+    """
+    calls, malformed = extract_tool_calls(response)
+    resp_bytes = len(response.encode("utf-8", errors="ignore"))
+    reward = 0.0
+
+    if malformed == 0 and len(calls) > 0:
+        reward += 0.20
+    elif malformed > 0:
+        reward -= 0.25
+
+    expected_tool = task.expected_tool or "calc"
+    matched = [c for c in calls if c.get("name") == expected_tool]
+    if not matched:
+        reward = min(reward, -0.15) if malformed > 0 else reward - 0.10
+        return float(max(-0.5, min(1.0, reward)))
+
+    reward += 0.20  # exact `calc` tool name
+    args = matched[0].get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = None
+    expr = args.get("expr") if isinstance(args, dict) else None
+    val = safe_eval_calc_expr(expr) if isinstance(expr, str) else None
+    if val is None:
+        return float(max(-0.5, min(1.0, reward - 0.20)))
+
+    # Coefficient fidelity check: penalize digit copy-drift when required_nums are specified
+    req_nums = (task.expected_args or {}).get("required_nums") if isinstance(task.expected_args, dict) else None
+    if req_nums:
+        expr_nums = set(_NUM_TOKEN_RE.findall(expr))
+        hits = sum(1 for n in req_nums if str(n) in expr_nums)
+        reward += 0.20 * (hits / len(req_nums))
+    else:
+        reward += 0.20
+
+    # Exact numeric evaluation check
+    if task.expected_value is not None:
+        if math.isclose(val, float(task.expected_value), rel_tol=1e-4, abs_tol=1e-4):
+            reward += 0.40
+        else:
+            reward -= 0.15
+    else:
+        reward += 0.40
+
+    if len(calls) > 1:
+        reward -= 0.05 * (len(calls) - 1)
+    if resp_bytes > task.max_target_bytes:
+        excess = (resp_bytes - task.max_target_bytes) / max(1, task.max_target_bytes)
+        reward -= min(0.2, 0.1 * excess)
+    return float(max(-0.5, min(1.0, reward)))
+
+
 def verify_rollout(response: str, task: RLVRTask) -> float:
-    """Dispatch deterministic RLVR verification for tool-calling or coding/3D-script tasks."""
-    if getattr(task, "task_type", "tool") == "code":
+    """Dispatch deterministic RLVR verification for tool-calling, coding, or TIR `calc` tasks."""
+    ttype = getattr(task, "task_type", "tool")
+    if ttype == "code":
         return verify_code_rollout(response, task)
+    if ttype == "tir_calc":
+        return verify_tir_calc_rollout(response, task)
     return verify_tool_call_rollout(response, task)
 
 
@@ -358,6 +476,7 @@ def load_rlvr_tasks(manifest_path: str) -> list[RLVRTask]:
                 task_type=str(rec.get("task_type", "code" if rec.get("test_code") else "tool")),
                 test_code=rec.get("test_code"),
                 timeout_s=float(rec.get("timeout_s", 3.0)),
+                expected_value=float(rec["expected_value"]) if rec.get("expected_value") is not None else None,
             ))
     if not tasks:
         raise ValueError(f"No valid RLVR tasks in {manifest_path!r}")
@@ -418,11 +537,12 @@ class DrGRPOTrainer:
 
         advs = compute_dr_grpo_advantages(rewards, ngrpo_penalty=0.0)
         if advs is None or all(abs(a) < 1e-8 for a in advs):
-            return {"mean_reward": sum(rewards) / len(rewards), "loss": 0.0, "skipped": 1.0}
+            return {"mean_reward": sum(rewards) / len(rewards), "loss": 0.0, "kl": 0.0, "skipped": 1.0}
 
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         total_loss = 0.0
+        kl_vals: list[float] = []
         for gen_px, adv in zip(rollout_px, advs):
             if abs(adv) < 1e-8 or gen_px.size(1) <= p_len:
                 continue
@@ -439,6 +559,7 @@ class DrGRPOTrainer:
                     ref_tok_lp = F.log_softmax(ref_logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
                 ratio_log = (ref_tok_lp - tok_lp).clamp(-10.0, 10.0)
                 kl = (ratio_log.exp() - ratio_log - 1.0).mean()
+                kl_vals.append(float(kl.detach()))
                 pg_loss = pg_loss + self.kl_beta * kl
             scaled = pg_loss / len(rollout_px)
             scaled.backward()
@@ -446,4 +567,5 @@ class DrGRPOTrainer:
 
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
-        return {"mean_reward": sum(rewards) / len(rewards), "loss": total_loss, "skipped": 0.0}
+        mean_kl = sum(kl_vals) / len(kl_vals) if kl_vals else 0.0
+        return {"mean_reward": sum(rewards) / len(rewards), "loss": total_loss, "kl": mean_kl, "skipped": 0.0}

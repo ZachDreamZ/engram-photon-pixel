@@ -270,3 +270,23 @@ def test_prompt_alignment_assistant_fsm_and_ref_kl():
     tr = DrGRPOTrainer(m, opt, kl_beta=0.05)
     assert tr.ref_model is not None
     assert all(not p.requires_grad for p in tr.ref_model.parameters())
+
+
+def test_tir_calc_verifier_and_safe_eval():
+    from pixel import RLVRTask, safe_eval_calc_expr, verify_tir_calc_rollout, verify_rollout
+
+    assert safe_eval_calc_expr("(12 + 9) / (7 - 4)") == 7.0
+    assert safe_eval_calc_expr("2 ** 100") is None  # bounded exponent guard
+    assert safe_eval_calc_expr("__import__('os').system('id')") is None  # AST-safe guard
+
+    task = RLVRTask(
+        prompt="Solve 7x - 9 = 4x + 12",
+        expected_tool="calc",
+        expected_args={"required_nums": ["7", "4", "9", "12"]},
+        task_type="tir_calc",
+        expected_value=7.0,
+    )
+    good = '<think>3x = 21</think><tool_call>{"name": "calc", "arguments": {"expr": "(12 + 9) / (7 - 4)"}}</tool_call>'
+    drift = '<think>3x = 21</think><tool_call>{"name": "calc", "arguments": {"expr": "(13 + 9) / (7 - 4)"}}</tool_call>'
+    assert verify_rollout(good, task) == 1.0
+    assert verify_tir_calc_rollout(drift, task) < 0.5
