@@ -21,16 +21,16 @@ for n, mod in m.named_modules():
 files = sorted(glob.glob('/kaggle/working/data/sota_1gb/*.txt'))
 if files:
     raw = open(files[0], 'rb').read(2 * 1536)
-    x = torch.tensor(list(raw[:2*1536]), dtype=torch.long, device='cuda').view(2, 1536)
+    x = torch.tensor(list(raw[:2*1536]), dtype=torch.long, device='cuda').view(2, 512, 3)
 else:
-    x = torch.randint(0, 256, (2, 1536), device='cuda')
+    x = torch.randint(0, 256, (2, 512, 3), device='cuda')
 
 with torch.amp.autocast('cuda', dtype=torch.float16):
     loss = m(pixel_values=x, labels=x, chunked_loss_bytes=2048, z_loss=1e-4)
-print('LOSS_FP16:', float(loss.item()))
+print('LOSS_FP16:', float(loss.loss.item()))
 with torch.amp.autocast('cuda', enabled=False):
     loss32 = m(pixel_values=x, labels=x, chunked_loss_bytes=2048, z_loss=1e-4)
-print('LOSS_FP32:', float(loss32.item()))
+print('LOSS_FP32:', float(loss32.loss.item()))
 print('TOP 20 MAX ABS ACTIVATIONS:')
 for n, v in sorted(hi.items(), key=lambda kv: kv[1], reverse=True)[:20]:
     print(f'{v:12.2f}  {n}')
