@@ -852,6 +852,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 self.coarse_mhc = getattr(config, 'coarse_mhc', False)
                 self.coarse_attn_res = getattr(config, 'coarse_attn_res', False)
                 self.coarse_loops = int(getattr(config, 'coarse_loops', 1))
+                self.loop_rectified = bool(getattr(config, 'loop_rectified', False))
                 self.coarse_max_loops = int(getattr(config, 'coarse_max_loops', max(4, self.coarse_loops)))
                 self.last_loop_kv = bool(getattr(config, 'last_loop_kv', True))
                 self.ngpt_coarse = bool(getattr(config, 'ngpt_coarse', False))
@@ -1053,6 +1054,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         new_kvs = [] if (commit_kv and (past_kvs is not None or not self.training)) else None
         streams = c.unsqueeze(2).expand(-1, -1, 4, -1).contiguous() if self.coarse_mhc else None
         hist = [c] if self.coarse_attn_res else None
+        dflash_hiddens = [] if getattr(self, "dflash_enabled", False) else None
         for idx, blk in enumerate(self.coarse_blocks):
             p_kv = None if past_kvs is None else past_kvs[idx]
             if self.coarse_mhc:
@@ -1074,8 +1076,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
             if self.coarse_attn_res:
                 hist.append(c)
                 c = self.coarse_attn_res_layers[idx](hist)
+            if dflash_hiddens is not None:
+                dflash_hiddens.append(c.detach())
             if new_kvs is not None:
                 new_kvs.append(shared_kv if blk.produce_kv else None)
+        if dflash_hiddens is not None:
+            self._last_coarse_hiddens = dflash_hiddens
         return c, new_kvs
 
     def _run_coarse(self, c, past_kvs=None, kv_quant="none", num_loops=None, pos_offset=None):
@@ -1354,6 +1360,30 @@ class PixelForCausalLM(PixelPreTrainedModel):
             return None
         return w * pl
 
+    def _collect_moe_aux_loss(self, moe_weight: float = 0.01):
+        if moe_weight <= 0.0 or not self.training:
+            return None
+        losses = [
+            blk.moe._last_moe_loss
+            for blk in getattr(self, "coarse_blocks", ())
+            if getattr(blk, "moe", None) is not None and getattr(blk.moe, "_last_moe_loss", None) is not None
+        ]
+        if not losses:
+            return None
+        return float(moe_weight) * torch.stack(losses).mean()
+
+    def _compute_dflash_loss(self, targets_3d, dflash_weight: float = 0.1):
+        if not getattr(self, "dflash_enabled", False) or dflash_weight <= 0.0 or not self.training:
+            return None
+        hiddens = getattr(self, "_last_coarse_hiddens", None)
+        if not hiddens:
+            return None
+        flat_t = targets_3d.reshape(targets_3d.size(0), -1)
+        bsz = getattr(self.dflash, "block_size", 8)
+        if flat_t.size(1) < bsz:
+            return None
+        return float(dflash_weight) * self.dflash.compute_loss(hiddens, flat_t[:, -bsz:])
+
     def _compute_mtp_loss(self, fused_hist, targets_3d, chunk_bytes: int = 0, mtp_weight: float = 0.2):
         horizon = getattr(self, "mtp_horizon", 0)
         if horizon <= 0 or fused_hist is None:
@@ -1446,6 +1476,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
         ponder_loss = self._collect_ponder_aux_loss()
         if ponder_loss is not None:
             loss = loss + ponder_loss
+        moe_loss = self._collect_moe_aux_loss()
+        if moe_loss is not None:
+            loss = loss + moe_loss
+        dflash_loss = self._compute_dflash_loss(targets)
+        if dflash_loss is not None:
+            loss = loss + dflash_loss
         return loss
 
     def forward(
@@ -1492,6 +1528,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     ponder_loss = self._collect_ponder_aux_loss()
                     if ponder_loss is not None:
                         loss = loss + ponder_loss
+                    moe_loss = self._collect_moe_aux_loss()
+                    if moe_loss is not None:
+                        loss = loss + moe_loss
+                    dflash_loss = self._compute_dflash_loss(targets)
+                    if dflash_loss is not None:
+                        loss = loss + dflash_loss
                 else:
                     loss = pixel_values.sum() * 0.0
                 return CausalLMOutput(loss=loss, logits=None)
@@ -1522,6 +1564,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     ponder_loss = self._collect_ponder_aux_loss()
                     if ponder_loss is not None:
                         loss = loss + ponder_loss
+                    moe_loss = self._collect_moe_aux_loss()
+                    if moe_loss is not None:
+                        loss = loss + moe_loss
+                    dflash_loss = self._compute_dflash_loss(targets_3d)
+                    if dflash_loss is not None:
+                        loss = loss + dflash_loss
             else:
                 loss = logits.sum() * 0.0
         return CausalLMOutput(loss=loss, logits=logits)
@@ -1746,6 +1794,10 @@ class PixelForCausalLM(PixelPreTrainedModel):
             rem_px = min(mp - slot_p, max_new_pixels - step_p)
             if use_spec and rem_px >= 2:
                 draft = suffix_idx.draft(3 * rem_px - 1)
+                if len(draft) < 2 and getattr(self, "dflash_enabled", False) and getattr(self, "_last_coarse_hiddens", None):
+                    anchor = torch.tensor([suffix_idx.hist[-1]], dtype=torch.long, device=out.device)
+                    d_top1, _ = self.dflash.draft_block(self._last_coarse_hiddens, anchor, top_k=1)
+                    draft = d_top1[0, : max(0, 3 * rem_px - 1)].tolist()
                 if len(draft) >= 2:
                     logits_v, l_seq_v, bufs_cat = self._verify_macro_batch(
                         draft, b_hist, loc_bufs, last_l, last_ng, u_cur, slot_p, mp
