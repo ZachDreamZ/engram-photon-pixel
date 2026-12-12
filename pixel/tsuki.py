@@ -175,6 +175,11 @@ def _iter_target_linears(model: nn.Module, cfg: TsukiConfig) -> list[tuple[str, 
             for idx, blk in enumerate(model.coarse_blocks):
                 if isinstance(getattr(blk, "w3", None), nn.Linear):
                     targets.append((f"coarse_blocks.{idx}.w3", blk.w3))
+                elif getattr(blk, "moe", None) is not None:
+                    if isinstance(getattr(blk.moe, "shared_w3", None), nn.Linear):
+                        targets.append((f"coarse_blocks.{idx}.moe.shared_w3", blk.moe.shared_w3))
+                    if isinstance(getattr(blk.moe, "latent_out", None), nn.Linear):
+                        targets.append((f"coarse_blocks.{idx}.moe.latent_out", blk.moe.latent_out))
     else:
         if not hasattr(model, "coarse_blocks"):
             raise ValueError("TsukiDreamer requires a HyperPixel model with coarse_blocks.")
@@ -183,6 +188,11 @@ def _iter_target_linears(model: nn.Module, cfg: TsukiConfig) -> list[tuple[str, 
                 mod = getattr(blk, attr, None)
                 if isinstance(mod, nn.Linear):
                     targets.append((f"coarse_blocks.{idx}.{attr}", mod))
+                elif attr == "w3" and getattr(blk, "moe", None) is not None:
+                    if isinstance(getattr(blk.moe, "shared_w3", None), nn.Linear):
+                        targets.append((f"coarse_blocks.{idx}.moe.shared_w3", blk.moe.shared_w3))
+                    if isinstance(getattr(blk.moe, "latent_out", None), nn.Linear):
+                        targets.append((f"coarse_blocks.{idx}.moe.latent_out", blk.moe.latent_out))
 
     if not targets:
         raise ValueError(f"No matching target linear modules found for preset={cfg.target_preset!r}.")

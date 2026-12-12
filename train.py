@@ -92,6 +92,8 @@ def parse_args(argv=None):
                    help="Engram hash table rows per order (0 = config default 512; 4096-8192 gives -0.21 to -0.27 BPB at 0 extra FLOPs)")
     m.add_argument("--coarse-loops", type=int, default=0,
                    help="Elastic Latent Recurrence (ELR) coarse loop count (0 = preset default; 2-4 for looped thinking)")
+    m.add_argument("--loop-rectified", action="store_true",
+                   help="enable Rectified Looped Transformer (RLT) interpolation in coarse loops")
     m.add_argument("--mixed-loops", action="store_true",
                    help="ELR mixed-depth training: sample loop count k in [1..coarse_loops] per micro-batch")
     m.add_argument("--ngpt-coarse", action="store_true",
@@ -333,6 +335,8 @@ def build_config(args):
         overrides["ngram_table_size"] = args.ngram_table_size
     if getattr(args, "coarse_loops", 0) > 0:
         overrides["coarse_loops"] = args.coarse_loops
+    if getattr(args, "loop_rectified", False):
+        overrides["loop_rectified"] = True
     if getattr(args, "ngpt_coarse", False):
         overrides["ngpt_coarse"] = True
     if getattr(args, "dms_kv", False):

@@ -111,3 +111,45 @@ def test_rectified_loop_norm_stability_and_grad_flow():
     assert torch.isfinite(out.loss)
     out.loss.backward()
     assert preset_config("2b_a0.6b_mm_254k").loop_rectified is True
+
+
+def test_dflash_joint_training_generation_and_tsuki_moe_targeting():
+    from pixel.tsuki import TsukiConfig, _iter_target_linears
+
+    cfg = PixelConfig(
+        macro_patch=3,
+        coarse_chunk=2,
+        level3_chunk=1,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        intermediate_size=128,
+        local_hidden_size=32,
+        local_num_layers=1,
+        max_position_embeddings=64,
+        coarse_loops=3,
+        loop_rectified=True,
+        moe_num_experts=4,
+        moe_top_k=2,
+        moe_latent_dim=32,
+        moe_expert_ffn=64,
+        moe_shared_ffn=64,
+        dflash_enabled=True,
+        dflash_dim=32,
+        dflash_layers=2,
+        dflash_block_size=8,
+    )
+    m = PixelForCausalLM(cfg).train()
+    assert m.loop_rectified is True
+    pix = torch.randint(32, 122, (2, 12, 3), dtype=torch.float32)
+    out = m(pixel_values=pix, labels=pix)
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    assert m.dflash.lm_head.weight.grad is not None and torch.isfinite(m.dflash.lm_head.weight.grad).all()
+
+    txt = m.generate_text("hello", max_new_pixels=4, temperature=0.0)
+    assert isinstance(txt, str) and len(txt) >= 5
+
+    targets = _iter_target_linears(m, TsukiConfig(target_preset="coarse_only"))
+    assert any("moe.shared_w3" in name for name, _ in targets)
