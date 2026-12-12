@@ -262,8 +262,10 @@ class MultimodalCorpus:
                 if not line:
                     continue
                 rec = json.loads(line)
-                if os.path.isfile(rec["image"]) and rec.get("text"):
-                    rows.append((rec["image"], rec["text"]))
+                imgs = rec.get("images") or ([rec["image"]] if rec.get("image") else [])
+                imgs = [p for p in imgs if isinstance(p, str) and os.path.isfile(p)]
+                if imgs and rec.get("text"):
+                    rows.append((imgs, rec["text"]))
         if len(rows) < 2:
             raise SystemExit(f"train.py: --mm-manifest {manifest_path!r} needs >= 2 valid rows")
         n_val = max(1, int(len(rows) * val_frac))
@@ -271,12 +273,17 @@ class MultimodalCorpus:
         self.val_rows = rows[-n_val:]
         self.gen = torch.Generator().manual_seed(seed)
 
-    def _load_pair(self, img_path, text):
+    def _load_pair(self, img_paths, text):
         from PIL import Image
-        with Image.open(img_path) as im:
-            im = im.convert("RGB").resize((self.image_size, self.image_size), Image.BICUBIC)
-            arr = np.asarray(im, dtype=np.uint8).copy()
-        img_t = torch.from_numpy(arr).permute(2, 0, 1).float()
+        if isinstance(img_paths, str):
+            img_paths = [img_paths]
+        views = []
+        for img_path in img_paths:
+            with Image.open(img_path) as im:
+                im = im.convert("RGB").resize((self.image_size, self.image_size), Image.BICUBIC)
+                arr = np.asarray(im, dtype=np.uint8).copy()
+            views.append(torch.from_numpy(arr).permute(2, 0, 1).float())
+        img_t = views[0] if len(views) == 1 else torch.stack(views, dim=0)  # [3,H,W] or [V,3,H,W]
         raw = text.encode("utf-8", errors="ignore").replace(b"\x00", b"")
         if len(raw) >= self.ctx:
             b = raw[:self.ctx]
@@ -285,17 +292,31 @@ class MultimodalCorpus:
         pix = torch.from_numpy(np.frombuffer(b, dtype=np.uint8).copy()).view(self.ctx // 3, 3).float()
         return pix, img_t
 
+    @staticmethod
+    def _collate_imgs(imgs):
+        max_v = max(1 if im.ndim == 3 else im.size(0) for im in imgs)
+        if max_v == 1:
+            return torch.stack([im if im.ndim == 3 else im[0] for im in imgs])
+        padded = []
+        for im in imgs:
+            v_im = im.unsqueeze(0) if im.ndim == 3 else im
+            if v_im.size(0) < max_v:
+                pad = v_im[-1:].expand(max_v - v_im.size(0), -1, -1, -1)
+                v_im = torch.cat([v_im, pad], dim=0)
+            padded.append(v_im)
+        return torch.stack(padded)  # [B, max_V, 3, H, W]
+
     def sample(self, batch):
         idx = torch.randint(0, len(self.train_rows), (batch,), generator=self.gen).tolist()
         pairs = [self._load_pair(*self.train_rows[i]) for i in idx]
-        return torch.stack([p[0] for p in pairs]), torch.stack([p[1] for p in pairs])
+        return torch.stack([p[0] for p in pairs]), self._collate_imgs([p[1] for p in pairs])
 
     def val_batches(self, batch, n_batches):
         out = []
         n = len(self.val_rows)
         for bi in range(n_batches):
             pairs = [self._load_pair(*self.val_rows[(bi * batch + j) % n]) for j in range(batch)]
-            out.append((torch.stack([p[0] for p in pairs]), torch.stack([p[1] for p in pairs])))
+            out.append((torch.stack([p[0] for p in pairs]), self._collate_imgs([p[1] for p in pairs])))
         return out
 
 
