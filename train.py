@@ -139,6 +139,8 @@ def parse_args(argv=None):
     r.add_argument("--threads", type=int, default=0, help="torch CPU threads (0 = leave default)")
     r.add_argument("--no-grad-checkpoint", action="store_true",
                    help="disable activation checkpointing (more VRAM, faster steps)")
+    r.add_argument("--compile", action="store_true",
+                   help="enable torch.compile() on CUDA/ROCm for fused kernel speedup")
     r.add_argument("--seed", type=int, default=1337)
 
     c = p.add_argument_group("checkpointing & logging")
@@ -519,14 +521,23 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
     model.train()
 
     raw_model = model
+    wrapped_model = _DDPForwardWrapper(raw_model)
+    if getattr(args, "compile", False) and hasattr(torch, "compile") and backend in ("cuda", "rocm"):
+        try:
+            wrapped_model = torch.compile(wrapped_model)
+            if is_master:
+                print("[train] enabled torch.compile()")
+        except Exception as exc:
+            if is_master:
+                print(f"[train] torch.compile() unavailable ({exc}); continuing eager")
     if ddp:
         ddp_kwargs = {"find_unused_parameters": True, "gradient_as_bucket_view": True}
         if backend in ("cuda", "rocm"):
             ddp_kwargs["device_ids"] = [local_rank]
             ddp_kwargs["output_device"] = local_rank
-        train_model = DDP(_DDPForwardWrapper(raw_model), **ddp_kwargs)
+        train_model = DDP(wrapped_model, **ddp_kwargs)
     else:
-        train_model = _DDPForwardWrapper(raw_model)
+        train_model = wrapped_model
 
     opt = HybridMuonAdamW(
         raw_model,

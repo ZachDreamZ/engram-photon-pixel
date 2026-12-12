@@ -16,7 +16,12 @@ class RMSNorm(nn.Module):
 
     def forward(self, x):
         x_f = x.float()
-        return (x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
+        y_f = x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight.float()
+        return y_f.to(x.dtype)
+
+
+def _fp32_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return F.normalize(x.float(), dim=-1, eps=eps).to(x.dtype)
 
 
 _ROPE_CACHE = {}
@@ -346,7 +351,7 @@ class FusedChunkedCEFn(torch.autograd.Function):
         ctx.save_for_backward(flat_h, weight, bias, flat_t)
         ctx.chunk_bytes = chunk_bytes
         ctx.z_loss = float(z_loss)
-        return (total_loss / n).to(flat_h.dtype)
+        return total_loss / n
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -411,8 +416,8 @@ class SinkhornCoarseMHC(nn.Module):
         return mixed, x_in
 
     def mix_out(self, mixed: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
-        w_post = F.softmax(self.H_post, dim=0)
-        return mixed + self.alpha * torch.einsum("i,btd->btid", w_post, delta)
+        w_post = F.softmax(self.H_post.float(), dim=0).to(delta.dtype)
+        return mixed + self.alpha.to(delta.dtype) * torch.einsum("i,btd->btid", w_post, delta)
 
 
 class CoarseLRAttnRes(nn.Module):
@@ -426,9 +431,9 @@ class CoarseLRAttnRes(nn.Module):
 
     def forward(self, history: list[torch.Tensor]) -> torch.Tensor:
         H = torch.stack(history, dim=0)
-        K_low = self.k_proj(H)
-        logits = torch.einsum("kbtr,r->kbt", K_low, self.query) * self.scale
-        w = F.softmax(logits, dim=0).unsqueeze(-1)
+        K_low = self.k_proj(H).float()
+        logits = torch.einsum("kbtr,r->kbt", K_low, self.query.float()) * self.scale
+        w = F.softmax(logits, dim=0).unsqueeze(-1).to(H.dtype)
         return (w * H).sum(dim=0)
 
 
@@ -631,11 +636,11 @@ class HyperPixelBlock(nn.Module):
         y = y.transpose(1, 2).contiguous().view(b, t, c)
         a = self.drop(self.proj(y))
         if self.ngpt:
-            x_n = F.normalize(x, dim=-1, eps=1e-6)
-            x = F.normalize(x_n + self.alpha_a.abs() * (F.normalize(a, dim=-1, eps=1e-6) - x_n), dim=-1, eps=1e-6)
+            x_n = _fp32_normalize(x)
+            x = _fp32_normalize(x_n + self.alpha_a.abs() * (_fp32_normalize(a) - x_n))
             u, v_ff = self.w12(self.n2(x)).chunk(2, dim=-1)
             m = self.drop(self.w3(u * F.silu(v_ff)))
-            out = F.normalize(x + self.alpha_m.abs() * (F.normalize(m, dim=-1, eps=1e-6) - x), dim=-1, eps=1e-6)
+            out = _fp32_normalize(x + self.alpha_m.abs() * (_fp32_normalize(m) - x))
         else:
             x = x + a
             u, v_ff = self.w12(self.n2(x)).chunk(2, dim=-1)
@@ -915,10 +920,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
         if flat_h.requires_grad or self.byte_embed.weight.requires_grad:
             return FusedChunkedCEFn.apply(flat_h, self.byte_embed.weight, self.out_bias, flat_t, chunk_bytes, float(z_loss))
         total_n = flat_t.numel()
-        loss_acc = flat_h.new_zeros(())
+        loss_acc = flat_h.new_zeros((), dtype=torch.float32)
+        w_f = self.byte_embed.weight.float()
+        b_f = self.out_bias.float()
         for start in range(0, total_n, chunk_bytes):
             end = min(total_n, start + chunk_bytes)
-            _logits = F.linear(flat_h[start:end], self.byte_embed.weight, self.out_bias)
+            _logits = F.linear(flat_h[start:end].float(), w_f, b_f)
             loss_acc = loss_acc + F.cross_entropy(_logits, flat_t[start:end], reduction="sum")
             if z_loss:
                 loss_acc = loss_acc + float(z_loss) * torch.logsumexp(_logits, dim=-1).pow(2).sum()
@@ -968,7 +975,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         use_halt = bool(getattr(self, "coarse_adaptive_halt", False)) and hasattr(self, "loop_halt_head") and k_loops > 1
         thresh = float(getattr(self, "coarse_halt_threshold", 0.99))
 
-        u_in = F.normalize(c, dim=-1, eps=1e-6) if ngpt else c
+        u_in = _fp32_normalize(c) if ngpt else c
         state = u_in
         max_l = getattr(self, "coarse_max_loops", max(4, k_loops))
         budget_emb = self.loop_budget_embed.weight[min(k_loops, max_l)].view(1, 1, -1) if has_elr else None
@@ -991,7 +998,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     delta = torch.sigmoid(self.loop_gate) * self.loop_alpha * (state - u_in)
                     state = u_in + delta + step_emb + budget_emb
             if ngpt:
-                state = F.normalize(state, dim=-1, eps=1e-6)
+                state = _fp32_normalize(state)
 
             if last_loop_kv:
                 loop_past = past_kvs
@@ -1290,9 +1297,10 @@ class PixelForCausalLM(PixelPreTrainedModel):
             if t > 1:
                 targets_3d = labels[:, 1:].round().clamp(0, 255).long()
                 targets = targets_3d.reshape(-1)
-                loss = F.cross_entropy(logits[:, :-1].reshape(-1, 256), targets)
+                logits_f = logits[:, :-1].reshape(-1, 256).float()
+                loss = F.cross_entropy(logits_f, targets)
                 if z_loss:
-                    loss = loss + float(z_loss) * torch.logsumexp(logits[:, :-1].reshape(-1, 256), dim=-1).pow(2).mean()
+                    loss = loss + float(z_loss) * torch.logsumexp(logits_f, dim=-1).pow(2).mean()
                 if self.architecture != "legacy":
                     if fused_for_mtp is not None:
                         mtp_loss = self._compute_mtp_loss(fused_for_mtp, targets_3d, chunk_bytes=0, mtp_weight=mtp_weight)
