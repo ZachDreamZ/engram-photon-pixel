@@ -2145,14 +2145,13 @@ class PixelForCausalLM(PixelPreTrainedModel):
 
     @torch.no_grad()
     def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=True, num_loops=None, images=None, video=None, audio=None, constrain_tool_call=False, constrain_utf8=True):
-        from .encoding import encode_text, decode_pixels
+        from .encoding import encode_prompt_aligned, decode_pixels
 
-        prefix = encode_text(prompt).float().unsqueeze(0).to(next(self.parameters()).device)
-        return decode_pixels(
-            self.generate_pixels(
-                prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant,
-                speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images,
-                video=video, audio=audio, constrain_tool_call=constrain_tool_call, constrain_utf8=constrain_utf8,
-            )[0],
-            errors="replace",
-        )
+        prefix_px, _ = encode_prompt_aligned(prompt)
+        prefix = prefix_px.float().unsqueeze(0).to(next(self.parameters()).device)
+        gen = self.generate_pixels(
+            prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant,
+            speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images,
+            video=video, audio=audio, constrain_tool_call=constrain_tool_call, constrain_utf8=constrain_utf8,
+        )[0]
+        return prompt + decode_pixels(gen[prefix.size(1):], errors="replace")
