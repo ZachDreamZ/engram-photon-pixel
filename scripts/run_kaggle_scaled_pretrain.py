@@ -73,6 +73,7 @@ def build_commands(args: argparse.Namespace) -> tuple[Optional[list[str]], list[
         "--lr-adam", str(args.lr_adam),
         "--lr-schedule", str(args.lr_schedule),
         "--z-loss", str(args.z_loss),
+        "--muon-clip", str(args.muon_clip),
         "--save-every", str(args.save_every),
         "--eval-every", str(args.eval_every),
         "--cautious-wd",
@@ -98,10 +99,11 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--ctx-bytes", type=int, default=1536)
-    ap.add_argument("--lr-muon", type=float, default=0.03)
-    ap.add_argument("--lr-adam", type=float, default=2e-3)
+    ap.add_argument("--lr-muon", type=float, default=0.015)
+    ap.add_argument("--lr-adam", type=float, default=1.5e-3)
     ap.add_argument("--lr-schedule", type=str, default="wsd", choices=["cosine", "wsd"])
     ap.add_argument("--z-loss", type=float, default=1e-4)
+    ap.add_argument("--muon-clip", type=float, default=3.0)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--grad-checkpoint", action="store_true", help="enable activation checkpointing (off by default to saturate T4 speed)")
