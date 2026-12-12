@@ -59,6 +59,13 @@ class PixelConfig(PretrainedConfig):
         vision_patch_size=14,
         vision_pool_size=2,
         vision_image_size=224,
+        audio_enabled=False,
+        audio_sample_rate=16000,
+        audio_patch_samples=320,
+        audio_hidden_size=256,
+        audio_num_layers=2,
+        audio_num_heads=4,
+        audio_max_patches=1024,
         image_gen_enabled=False,
         image_gen_size=64,
         image_gen_patch_size=8,
@@ -165,6 +172,13 @@ class PixelConfig(PretrainedConfig):
         self.vision_patch_size = int(vision_patch_size)
         self.vision_pool_size = int(vision_pool_size)
         self.vision_image_size = int(vision_image_size)
+        self.audio_enabled = bool(audio_enabled)
+        self.audio_sample_rate = int(audio_sample_rate)
+        self.audio_patch_samples = int(audio_patch_samples)
+        self.audio_hidden_size = int(audio_hidden_size)
+        self.audio_num_layers = int(audio_num_layers)
+        self.audio_num_heads = int(audio_num_heads)
+        self.audio_max_patches = int(audio_max_patches)
         self.image_gen_enabled = bool(image_gen_enabled)
         self.image_gen_size = int(image_gen_size)
         self.image_gen_patch_size = int(image_gen_patch_size)

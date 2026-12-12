@@ -1,6 +1,6 @@
 from .configuration_pixel import PixelConfig
 from .modeling_pixel import PixelForCausalLM, FusedChunkedCEFn, SinkhornCoarseMHC, CoarseLRAttnRes, TestTimeEngramMemory
-from .encoding import Text2PixelColor, PixelColor2Text, encode_text, decode_pixels
+from .encoding import Text2PixelColor, PixelColor2Text, UTF8TransitionFSM, encode_text, decode_pixels
 from .data import TextDataset, PixelDataCollator
 from .trainer import PixelTrainer, register_auto_classes
 from .optim import Muon, PortableAdamW, HybridMuonAdamW, WSDScheduler, ModelEMA, zeropower_via_newtonschulz, zeropower_via_polar_express
@@ -28,7 +28,10 @@ from .posttrain import (
     RLVRTask,
     DrGRPOTrainer,
     extract_tool_calls,
+    extract_python_code,
     verify_tool_call_rollout,
+    verify_code_rollout,
+    verify_rollout,
     compute_dr_grpo_advantages,
     load_rlvr_tasks,
 )
@@ -42,6 +45,7 @@ __all__ = [
     "TestTimeEngramMemory",
     "Text2PixelColor",
     "PixelColor2Text",
+    "UTF8TransitionFSM",
     "encode_text",
     "decode_pixels",
     "TextDataset",
@@ -78,7 +82,10 @@ __all__ = [
     "RLVRTask",
     "DrGRPOTrainer",
     "extract_tool_calls",
+    "extract_python_code",
     "verify_tool_call_rollout",
+    "verify_code_rollout",
+    "verify_rollout",
     "compute_dr_grpo_advantages",
     "load_rlvr_tasks",
 ]
