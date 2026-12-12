@@ -735,7 +735,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 for _ in range(local_layers)
             ])
             self.local_norm = RMSNorm(self.d_local, eps=config.layer_norm_eps)
+            self.adaptive_pool = bool(getattr(config, "adaptive_pool", False))
             self.macro_in = nn.Linear(self.bytes_per_macro * self.d_local, h, bias=False)
+            if self.adaptive_pool:
+                self.macro_salience = nn.Linear(self.d_local, 1, bias=True)
+                self.macro_pool_proj = nn.Linear(self.d_local, h, bias=False)
+                self.macro_pool_gate = nn.Parameter(torch.full((1, 1, h), 0.1))
 
             self.coarse_mhc = False
             self.coarse_attn_res = False
@@ -746,11 +751,19 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 self.fine_blocks = nn.ModuleList([MacroConvBlock(config) for _ in range(n_fine)])
                 self.fine_norm = RMSNorm(h, eps=config.layer_norm_eps)
                 self.chunk_down = nn.Linear(self.coarse_chunk * h, h, bias=False)
+                if self.adaptive_pool:
+                    self.chunk_salience = nn.Linear(h, 1, bias=True)
+                    self.chunk_pool_proj = nn.Linear(h, h, bias=False)
+                    self.chunk_pool_gate = nn.Parameter(torch.full((1, 1, h), 0.1))
 
                 if self.level3_chunk >= 2:
                     self.mid_block = MacroConvBlock(config)
                     self.mid_norm = RMSNorm(h, eps=config.layer_norm_eps)
                     self.l3_down = nn.Linear(self.level3_chunk * h, h, bias=False)
+                    if self.adaptive_pool:
+                        self.l3_salience = nn.Linear(h, 1, bias=True)
+                        self.l3_pool_proj = nn.Linear(h, h, bias=False)
+                        self.l3_pool_gate = nn.Parameter(torch.full((1, 1, h), 0.1))
                     self.start_l3 = nn.Parameter(torch.zeros(1, 1, h))
                     self.l3_up = nn.Linear(h, self.level3_chunk * h, bias=False)
                     self.l3_gate = nn.Parameter(torch.ones(1, 1, h))
@@ -830,6 +843,36 @@ class PixelForCausalLM(PixelPreTrainedModel):
             for blk in getattr(self, "coarse_blocks", ()):
                 if getattr(blk, "dms_kv", False):
                     nn.init.constant_(blk.dms_gate.bias, 1.5)
+
+    def _encode_macro(self, l_patches):
+        """Encode [B, M, P, d_local] byte patches to [B, M, H] with optional salience pooling."""
+        b, m, p, d = l_patches.shape
+        out = self.macro_in(l_patches.reshape(b, m, p * d))
+        if getattr(self, "adaptive_pool", False):
+            w = F.softmax(self.macro_salience(l_patches).float(), dim=-2).to(l_patches.dtype)
+            pooled = (w * l_patches).sum(dim=-2)
+            out = out + self.macro_pool_proj(pooled) * self.macro_pool_gate
+        return out
+
+    def _encode_chunk(self, f_chunks):
+        """Encode [B, M2, c2, H] macro chunks to [B, M2, H] with optional salience pooling."""
+        b, m2, c2, h = f_chunks.shape
+        out = self.chunk_down(f_chunks.reshape(b, m2, c2 * h))
+        if getattr(self, "adaptive_pool", False):
+            w = F.softmax(self.chunk_salience(f_chunks).float(), dim=-2).to(f_chunks.dtype)
+            pooled = (w * f_chunks).sum(dim=-2)
+            out = out + self.chunk_pool_proj(pooled) * self.chunk_pool_gate
+        return out
+
+    def _encode_l3(self, m2_chunks):
+        """Encode [B, M3, c3, H] mid chunks to [B, M3, H] with optional salience pooling."""
+        b, m3, c3, h = m2_chunks.shape
+        out = self.l3_down(m2_chunks.reshape(b, m3, c3 * h))
+        if getattr(self, "adaptive_pool", False):
+            w = F.softmax(self.l3_salience(m2_chunks).float(), dim=-2).to(m2_chunks.dtype)
+            pooled = (w * m2_chunks).sum(dim=-2)
+            out = out + self.l3_pool_proj(pooled) * self.l3_pool_gate
+        return out
 
     def _fuse_hidden(self, u, l_prev, slot_indices, ng_prev=None):
         """u, l_prev[, ng_prev]: [B, N, 3, d], slot_indices: [N] in [0..macro_patch-1] -> [B, N, 3, d]."""
@@ -1006,7 +1049,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
 
         m_full = t // mp
         if m_full > 0:
-            x = self.macro_in(l[:, : m_full * 3 * mp].reshape(b, m_full, self.bytes_per_macro * d))
+            x = self._encode_macro(l[:, : m_full * 3 * mp].reshape(b, m_full, self.bytes_per_macro, d))
             if self.coarse_chunk >= 2:
                 # Level 1: Fine Macro-RGB (O(1) conv state, 0 KV-cache)
                 for blk in self.fine_blocks:
@@ -1017,7 +1060,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 c2 = self.coarse_chunk
                 m2 = m_full // c2
                 if m2 > 0:
-                    c2_in = self.chunk_down(f[:, : m2 * c2].reshape(b, m2, c2 * h))
+                    c2_in = self._encode_chunk(f[:, : m2 * c2].reshape(b, m2, c2, h))
                     if self.level3_chunk >= 2:
                         m2_mid = self.mid_norm(
                             checkpoint(self.mid_block, c2_in, use_reentrant=False)
@@ -1027,7 +1070,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                         c3 = self.level3_chunk
                         m3 = m2 // c3
                         if m3 > 0:
-                            c3_in = self.l3_down(m2_mid[:, : m3 * c3].reshape(b, m3, c3 * h))
+                            c3_in = self._encode_l3(m2_mid[:, : m3 * c3].reshape(b, m3, c3, h))
                             c3_out, _ = self._run_coarse(c3_in, num_loops=num_loops)
                             c3_prev = torch.cat([self.start_l3.expand(b, 1, -1), c3_out], dim=1)
                         else:
@@ -1380,7 +1423,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         m1 = t0 // mp
         m2 = m1 // c2
         if m1 > 0:
-            x_fin = self.macro_in(l_all[:, : m1 * P].reshape(b, m1, P * d))
+            x_fin = self._encode_macro(l_all[:, : m1 * P].reshape(b, m1, P, d))
             fin_bufs = []
             for blk in self.fine_blocks:
                 h_fin = blk.n1(x_fin)
@@ -1394,7 +1437,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             f_all = None
 
         if m2 > 0:
-            c2_in = self.chunk_down(f_all[:, : m2 * c2].reshape(b, m2, c2 * h))
+            c2_in = self._encode_chunk(f_all[:, : m2 * c2].reshape(b, m2, c2, h))
             if c3 >= 2:
                 k_mid = self.mid_block.kernel_size
                 h_mid = self.mid_block.n1(c2_in)
@@ -1403,7 +1446,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 m2_mid = self.mid_norm(self.mid_block(c2_in))
                 m3 = m2 // c3
                 if m3 > 0:
-                    c3_in = self.l3_down(m2_mid[:, : m3 * c3].reshape(b, m3, c3 * h))
+                    c3_in = self._encode_l3(m2_mid[:, : m3 * c3].reshape(b, m3, c3, h))
                     c3_out, past_kvs = self._run_coarse(c3_in, kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
                     coarse_pos = m3
                     c3_prev = torch.cat([self.start_l3.expand(b, 1, -1), c3_out], dim=1)
@@ -1542,14 +1585,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
                         step_p += n_full
                         p_idx = t0 + step_p - 1
                         if len(macro_l_accum) == P:
-                            x_m = self.macro_in(torch.cat(macro_l_accum, dim=-1)).unsqueeze(1)
+                            x_m = self._encode_macro(torch.stack(macro_l_accum, dim=1).unsqueeze(1))
                             macro_l_accum.clear()
                             for idx, blk in enumerate(self.fine_blocks):
                                 x_m, fin_bufs[idx] = blk.step(x_m, fin_bufs[idx])
                             last_f = self.fine_norm(x_m)[:, 0, :]
                             fine_accum.append(last_f)
                             if len(fine_accum) == c2:
-                                c2_new = self.chunk_down(torch.cat(fine_accum, dim=-1)).unsqueeze(1)
+                                c2_new = self._encode_chunk(torch.stack(fine_accum, dim=1).unsqueeze(1))
                                 fine_accum.clear()
                                 if c3 >= 2:
                                     sub_l2 = len(m2_accum)
@@ -1559,7 +1602,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                                     td_chunk = self.chunk_up(c2_fused).view(b, c2, h)
                                     m2_accum.append(m2_cur[:, 0, :])
                                     if len(m2_accum) == c3:
-                                        c3_new = self.l3_down(torch.cat(m2_accum, dim=-1)).unsqueeze(1)
+                                        c3_new = self._encode_l3(torch.stack(m2_accum, dim=1).unsqueeze(1))
                                         m2_accum.clear()
                                         c3_step, past_kvs = self._run_coarse(c3_new, past_kvs=past_kvs, kv_quant=kv_quant, num_loops=num_loops, pos_offset=coarse_pos)
                                         coarse_pos += 1
@@ -1626,7 +1669,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             step_p += 1
 
             if len(macro_l_accum) == P:
-                x_m = self.macro_in(torch.cat(macro_l_accum, dim=-1)).unsqueeze(1)
+                x_m = self._encode_macro(torch.stack(macro_l_accum, dim=1).unsqueeze(1))
                 macro_l_accum.clear()
                 for idx, blk in enumerate(self.fine_blocks):
                     x_m, fin_bufs[idx] = blk.step(x_m, fin_bufs[idx])
@@ -1634,7 +1677,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 fine_accum.append(last_f)
 
                 if len(fine_accum) == c2:
-                    c2_new = self.chunk_down(torch.cat(fine_accum, dim=-1)).unsqueeze(1)
+                    c2_new = self._encode_chunk(torch.stack(fine_accum, dim=1).unsqueeze(1))
                     fine_accum.clear()
                     if c3 >= 2:
                         sub_l2 = len(m2_accum)
@@ -1644,7 +1687,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                         td_chunk = self.chunk_up(c2_fused).view(b, c2, h)
                         m2_accum.append(m2_cur[:, 0, :])
                         if len(m2_accum) == c3:
-                            c3_new = self.l3_down(torch.cat(m2_accum, dim=-1)).unsqueeze(1)
+                            c3_new = self._encode_l3(torch.stack(m2_accum, dim=1).unsqueeze(1))
                             m2_accum.clear()
                             c3_step, past_kvs = self._run_coarse(c3_new, past_kvs=past_kvs, kv_quant=kv_quant, num_loops=num_loops, pos_offset=coarse_pos)
                             coarse_pos += 1
