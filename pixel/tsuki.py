@@ -506,6 +506,7 @@ class TsukiDreamer:
             kl, tl = _probe(a)
             if kl <= self.cfg.max_canary_kl and tl < best_loss:
                 best_alpha, best_kl, best_loss = a, kl, tl
+                # Bracket upward while safely inside Canary KL budget and loss keeps dropping
                 for _ in range(self.cfg.max_expand_steps):
                     a_next = a * 2.0
                     kl_n, tl_n = _probe(a_next)
@@ -513,12 +514,14 @@ class TsukiDreamer:
                         best_alpha, best_kl, best_loss = a_next, kl_n, tl_n
                         a = a_next
                     else:
+                        # One midpoint refinement between best_alpha and a_next
                         a_mid = 0.5 * (best_alpha + a_next)
                         kl_m, tl_m = _probe(a_mid)
                         if kl_m <= self.cfg.max_canary_kl and tl_m < best_loss:
                             best_alpha, best_kl, best_loss = a_mid, kl_m, tl_m
                         break
             else:
+                # Shrink downward until inside Canary KL budget with improved target loss
                 for _ in range(self.cfg.max_shrink_steps):
                     a *= 0.5
                     kl, tl = _probe(a)
