@@ -40,6 +40,7 @@ class PixelConfig(PretrainedConfig):
         coarse_attn_res=False,
         coarse_loops=1,
         coarse_max_loops=4,
+        loop_rectified=False,
         last_loop_kv=True,
         ngpt_coarse=False,
         coarse_swa_window=0,
@@ -50,6 +51,29 @@ class PixelConfig(PretrainedConfig):
         coarse_halt_threshold=0.99,
         coarse_ponder_weight=0.01,
         adaptive_pool=False,
+        vision_enabled=False,
+        vision_hidden_size=384,
+        vision_num_layers=6,
+        vision_num_heads=6,
+        vision_intermediate_size=1024,
+        vision_patch_size=14,
+        vision_pool_size=2,
+        vision_image_size=224,
+        image_gen_enabled=False,
+        image_gen_size=64,
+        image_gen_patch_size=8,
+        image_gen_dim=256,
+        image_gen_layers=4,
+        image_gen_heads=4,
+        moe_num_experts=0,
+        moe_top_k=2,
+        moe_latent_dim=0,
+        moe_expert_ffn=0,
+        moe_shared_ffn=0,
+        dflash_enabled=False,
+        dflash_dim=256,
+        dflash_layers=2,
+        dflash_block_size=8,
         **kwargs,
     ):
         if channels != 3:
@@ -122,6 +146,7 @@ class PixelConfig(PretrainedConfig):
         self.coarse_attn_res = coarse_attn_res
         self.coarse_loops = coarse_loops
         self.coarse_max_loops = coarse_max_loops
+        self.loop_rectified = bool(loop_rectified)
         self.last_loop_kv = last_loop_kv
         self.ngpt_coarse = ngpt_coarse
         self.coarse_swa_window = coarse_swa_window
@@ -132,4 +157,27 @@ class PixelConfig(PretrainedConfig):
         self.coarse_halt_threshold = float(coarse_halt_threshold)
         self.coarse_ponder_weight = float(coarse_ponder_weight)
         self.adaptive_pool = bool(adaptive_pool)
+        self.vision_enabled = bool(vision_enabled)
+        self.vision_hidden_size = int(vision_hidden_size)
+        self.vision_num_layers = int(vision_num_layers)
+        self.vision_num_heads = int(vision_num_heads)
+        self.vision_intermediate_size = int(vision_intermediate_size)
+        self.vision_patch_size = int(vision_patch_size)
+        self.vision_pool_size = int(vision_pool_size)
+        self.vision_image_size = int(vision_image_size)
+        self.image_gen_enabled = bool(image_gen_enabled)
+        self.image_gen_size = int(image_gen_size)
+        self.image_gen_patch_size = int(image_gen_patch_size)
+        self.image_gen_dim = int(image_gen_dim)
+        self.image_gen_layers = int(image_gen_layers)
+        self.image_gen_heads = int(image_gen_heads)
+        self.moe_num_experts = int(moe_num_experts)
+        self.moe_top_k = int(moe_top_k)
+        self.moe_latent_dim = int(moe_latent_dim)
+        self.moe_expert_ffn = int(moe_expert_ffn)
+        self.moe_shared_ffn = int(moe_shared_ffn)
+        self.dflash_enabled = bool(dflash_enabled)
+        self.dflash_dim = int(dflash_dim)
+        self.dflash_layers = int(dflash_layers)
+        self.dflash_block_size = int(dflash_block_size)
         super().__init__(**kwargs)
