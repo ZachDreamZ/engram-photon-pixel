@@ -1049,6 +1049,26 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 loss_acc = loss_acc + float(z_loss) * torch.logsumexp(_logits, dim=-1).pow(2).sum()
         return loss_acc / total_n
 
+    def _masked_cross_entropy(self, fused, targets, loss_mask, chunk_bytes: int = 1024, z_loss: float = 0.0):
+        """Memory-safe chunked cross-entropy with per-byte SFT assistant loss masking."""
+        flat_h = fused.reshape(-1, fused.size(-1))
+        flat_t = targets.reshape(-1)
+        flat_m = loss_mask.reshape(-1).float()
+        n = flat_t.numel()
+        step = chunk_bytes if chunk_bytes > 0 else n
+        w_f = self.byte_embed.weight.float()
+        b_f = self.out_bias.float()
+        loss_acc = flat_h.new_zeros((), dtype=torch.float32)
+        for s in range(0, n, step):
+            e = min(n, s + step)
+            lg = F.linear(flat_h[s:e].float(), w_f, b_f)
+            ce = F.cross_entropy(lg, flat_t[s:e], reduction="none")
+            m_c = flat_m[s:e]
+            loss_acc = loss_acc + (ce * m_c).sum()
+            if z_loss:
+                loss_acc = loss_acc + float(z_loss) * (torch.logsumexp(lg, dim=-1).pow(2) * m_c).sum()
+        return loss_acc / flat_m.sum().clamp_min(1.0)
+
     def _run_coarse_once(self, c, past_kvs=None, kv_quant="none", commit_kv=True, pos_offset=None):
         shared_kv = None
         new_kvs = [] if (commit_kv and (past_kvs is not None or not self.training)) else None
@@ -1435,6 +1455,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         mtp_weight: float = 0.2,
         dms_weight: float = 0.01,
         images=None,
+        loss_mask=None,
     ):
         """NVIDIA RLP (ICLR 2026) directional pretraining loss for HyperPixel-Loop.
 
@@ -1443,7 +1464,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         """
         k = getattr(self, "coarse_loops", 1) if num_loops is None else int(num_loops)
         if k <= 1 or pixel_values.size(1) <= 1:
-            return self(pixel_values=pixel_values, labels=labels, chunked_loss_bytes=chunked_loss_bytes, z_loss=z_loss, num_loops=k, images=images).loss
+            return self(pixel_values=pixel_values, labels=labels, chunked_loss_bytes=chunked_loss_bytes, z_loss=z_loss, num_loops=k, images=images, loss_mask=loss_mask).loss
         targets = labels[:, 1:].round().clamp(0, 255).long()
         with torch.no_grad():
             base_fused = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=1, images=images)
@@ -1453,8 +1474,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
         ig = (nll_base - nll_think).clamp(-ig_clip, ig_clip)
         # Focus directional updates where deeper looping hasn't yet outperformed 1-loop + margin
         w_dir = 1.0 - torch.sigmoid(ig.detach())
-        dir_loss = (w_dir * nll_think).mean() + F.relu(0.05 - (nll_base - nll_think)).mean()
-        loss = nll_think.mean() + float(rlp_weight) * dir_loss
+        if loss_mask is not None:
+            fm = loss_mask.reshape(-1).float()
+            denom = fm.sum().clamp_min(1.0)
+            dir_loss = ((w_dir * nll_think) * fm).sum() / denom + (F.relu(0.05 - (nll_base - nll_think)) * fm).sum() / denom
+            loss = (nll_think * fm).sum() / denom + float(rlp_weight) * dir_loss
+        else:
+            dir_loss = (w_dir * nll_think).mean() + F.relu(0.05 - (nll_base - nll_think)).mean()
+            loss = nll_think.mean() + float(rlp_weight) * dir_loss
         if z_loss > 0.0:
             flat_h = think_fused.reshape(-1, think_fused.size(-1))
             n = flat_h.size(0)
@@ -1494,6 +1521,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         mtp_weight: float = 0.2,
         dms_weight: float = 0.01,
         images=None,
+        loss_mask=None,
         **kwargs,
     ):
         if pixel_values is None or pixel_values.ndim != 3 or pixel_values.shape[-1] != 3:
@@ -1518,7 +1546,10 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 fused_hist = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops, images=images)
                 if t > 1 and fused_hist is not None:
                     targets = labels[:, 1:].round().clamp(0, 255).long()
-                    loss = self._chunked_cross_entropy(fused_hist, targets, chunked_loss_bytes, z_loss=z_loss)
+                    if loss_mask is not None:
+                        loss = self._masked_cross_entropy(fused_hist, targets, loss_mask, chunk_bytes=chunked_loss_bytes, z_loss=z_loss)
+                    else:
+                        loss = self._chunked_cross_entropy(fused_hist, targets, chunked_loss_bytes, z_loss=z_loss)
                     mtp_loss = self._compute_mtp_loss(fused_hist, targets, chunk_bytes=chunked_loss_bytes, mtp_weight=mtp_weight)
                     if mtp_loss is not None:
                         loss = loss + mtp_loss
@@ -1550,9 +1581,15 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 targets_3d = labels[:, 1:].round().clamp(0, 255).long()
                 targets = targets_3d.reshape(-1)
                 logits_f = logits[:, :-1].reshape(-1, 256).float()
-                loss = F.cross_entropy(logits_f, targets)
-                if z_loss:
-                    loss = loss + float(z_loss) * torch.logsumexp(logits_f, dim=-1).pow(2).mean()
+                if loss_mask is not None:
+                    fm = loss_mask.reshape(-1).float()
+                    loss = (F.cross_entropy(logits_f, targets, reduction="none") * fm).sum() / fm.sum().clamp_min(1.0)
+                    if z_loss:
+                        loss = loss + float(z_loss) * (torch.logsumexp(logits_f, dim=-1).pow(2) * fm).sum() / fm.sum().clamp_min(1.0)
+                else:
+                    loss = F.cross_entropy(logits_f, targets)
+                    if z_loss:
+                        loss = loss + float(z_loss) * torch.logsumexp(logits_f, dim=-1).pow(2).mean()
                 if self.architecture != "legacy":
                     if fused_for_mtp is not None:
                         mtp_loss = self._compute_mtp_loss(fused_for_mtp, targets_3d, chunk_bytes=0, mtp_weight=mtp_weight)
@@ -1654,7 +1691,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return logits, l_seq[0], bufs_cat
 
     @torch.no_grad()
-    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None):
+    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None, constrain_tool_call=False):
         """Bit-exact O(1)-local + L/18 (2-level) or L/36 (3-level) KV-cached autoregressive generation."""
         b, t0, _ = out.shape
         mp, c2, c3 = self.macro_patch, self.coarse_chunk, self.level3_chunk
@@ -1775,7 +1812,11 @@ class PixelForCausalLM(PixelPreTrainedModel):
         else:
             u_cur = l_all.new_zeros((b, mp, 3, d))
 
-        use_spec = bool(speculative and b == 1 and min_p <= 0.0 and not adaptive_temp and tte_alpha <= 0.0 and not ban_nul)
+        tool_fsm = None
+        if constrain_tool_call and b == 1:
+            from .posttrain import ToolCallByteFSM
+            tool_fsm = ToolCallByteFSM(flat_b[0].tolist())
+        use_spec = bool(speculative and b == 1 and min_p <= 0.0 and not adaptive_temp and tte_alpha <= 0.0 and not ban_nul and tool_fsm is None)
         suffix_idx = _SuffixIndex(flat_b[0].tolist()) if use_spec else None
         tte_mem = None
         tte_hist = None
@@ -1928,7 +1969,11 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 scores = F.linear(fused[:, 0, 0, :], self.byte_embed.weight, self.out_bias)
                 if tte_mem is not None:
                     scores = tte_mem.bias_logits(tte_hist, scores)
+                if tool_fsm is not None:
+                    scores = tool_fsm.mask_logits(scores)
                 tok = self._sample_byte(scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
+                if tool_fsm is not None:
+                    tool_fsm.advance(int(tok[0].item()))
                 if tte_mem is not None:
                     b_val = int(tok[0].item())
                     surp = -float(F.log_softmax(scores[0], dim=-1)[b_val].item())
@@ -1994,14 +2039,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return torch.cat([out, torch.stack(generated, dim=1)], dim=1)
 
     @torch.no_grad()
-    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None):
+    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None, constrain_tool_call=False):
         self.eval()
         out = pixel_values.unsqueeze(0) if pixel_values.ndim == 2 else pixel_values.clone()
         b = out.size(0)
         max_ctx = self.config.max_position_embeddings
 
         if use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2 and out.size(1) >= 1:
-            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images)
+            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images, constrain_tool_call=constrain_tool_call)
 
         for _ in range(max_new_pixels):
             if self.architecture == "legacy":
@@ -2028,7 +2073,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return out
 
     @torch.no_grad()
-    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=True, num_loops=None, images=None):
+    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=True, num_loops=None, images=None, constrain_tool_call=False):
         from .encoding import encode_text, decode_pixels
 
         prefix = encode_text(prompt).float().unsqueeze(0).to(next(self.parameters()).device)
@@ -2036,6 +2081,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             self.generate_pixels(
                 prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant,
                 speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images,
+                constrain_tool_call=constrain_tool_call,
             )[0],
             errors="replace",
         )
