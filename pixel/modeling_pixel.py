@@ -508,19 +508,29 @@ class LatentMoEFFN(nn.Module):
         else:
             self._last_moe_loss = None
 
-        z = self.latent_in(x).reshape(b * t, -1)
-        flat_idx = top_idx.reshape(b * t, self.top_k)
-        flat_w = top_w.reshape(b * t, self.top_k)
-        routed = torch.zeros_like(z)
-        for e_id in range(self.num_experts):
-            mask = (flat_idx == e_id)
-            if not mask.any():
-                continue
-            tok_pos, slot_pos = mask.nonzero(as_tuple=True)
-            ze = z.index_select(0, tok_pos)
-            u, v = self.experts_w12[e_id](ze).chunk(2, dim=-1)
-            ye = self.experts_w3[e_id](u * F.silu(v)) * flat_w[tok_pos, slot_pos].unsqueeze(-1)
-            routed.index_add_(0, tok_pos, ye.to(routed.dtype))
+        n_tok = b * t
+        z = self.latent_in(x).reshape(n_tok, -1)
+        flat_idx = top_idx.reshape(n_tok, self.top_k)
+        flat_w = top_w.reshape(n_tok, self.top_k).to(z.dtype)
+        route_w = torch.zeros(n_tok, self.num_experts, device=z.device, dtype=z.dtype)
+        route_w.scatter_add_(1, flat_idx, flat_w)
+
+        w12 = torch.stack([e.weight for e in self.experts_w12], dim=0).to(z.dtype)  # [E, 2*F, D]
+        w3 = torch.stack([e.weight for e in self.experts_w3], dim=0).to(z.dtype)    # [E, D, F]
+
+        def _run_chunk(zc: torch.Tensor, rwc: torch.Tensor) -> torch.Tensor:
+            ze = zc.unsqueeze(0).expand(self.num_experts, -1, -1)  # [E, Nc, D]
+            u, v = torch.bmm(ze, w12.transpose(1, 2)).chunk(2, dim=-1)
+            ye = torch.bmm(u * F.silu(v), w3.transpose(1, 2))      # [E, Nc, D]
+            return (ye.permute(1, 0, 2) * rwc.unsqueeze(-1)).sum(dim=1)
+
+        if n_tok <= 2048:
+            routed = _run_chunk(z, route_w)
+        else:
+            routed = torch.cat(
+                [_run_chunk(z[i : i + 2048], route_w[i : i + 2048]) for i in range(0, n_tok, 2048)],
+                dim=0,
+            )
         return shared_out + self.latent_out(routed.view(b, t, -1))
 
 
@@ -1528,7 +1538,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         if z_loss > 0.0:
             flat_h = think_fused.reshape(-1, think_fused.size(-1))
             n = flat_h.size(0)
-            step = chunked_loss_bytes if chunked_loss_bytes > 0 else n
+            step = chunk_bytes = chunked_loss_bytes if chunked_loss_bytes > 0 else n
             w_f = self.byte_embed.weight.float()
             b_f = self.out_bias.float()
             z_acc = flat_h.new_zeros((), dtype=torch.float32)
