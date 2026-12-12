@@ -81,8 +81,8 @@ def parse_args(argv=None):
 
     m = p.add_argument_group("model")
     m.add_argument("--preset", default="l72",
-                   choices=["l72", "l48", "l36", "l18", "l72_loop", "l36_loop", "50m_loop", "50m_l18", "50m_l18_mm", "50m_mm_254k", "50m_l12", "100m_loop", "300m_loop", "2b_a0.6b_mm_254k", "3b_loop"],
-                   help="verified KV-cache / HyperPixel-Loop preset")
+                   choices=['l72', 'l48', 'l36', 'l18', 'l72_loop', 'l36_loop', '50m_loop', '50m_l18', '50m_l18_mm', '50m_mm_254k', '50m_l12', '50m_moe_254k', '100m_loop', '300m_loop', '300m_moe_254k', '300m_v4_moe_254k', '2b_a0.6b_mm_254k', '3b_loop'],
+                   help="verified KV-cache / HyperPixel-Loop / HyperPixel-v4 preset")
     m.add_argument("--hidden-size", type=int, default=384)
     m.add_argument("--layers", type=int, default=6)
     m.add_argument("--heads", type=int, default=6)
@@ -348,7 +348,7 @@ def preset_granularity(cfg):
 
 
 def build_config(args):
-    is_sized_preset = args.preset.lower() in ("50m_loop", "50m_l18", "50m_l18_mm", "50m_mm_254k", "50m_l12", "100m_loop", "300m_loop", "2b_a0.6b_mm_254k", "3b_loop")
+    is_sized_preset = args.preset.lower() in ('50m_loop', '50m_l18', '50m_l18_mm', '50m_mm_254k', '50m_l12', '50m_moe_254k', '100m_loop', '300m_loop', '300m_moe_254k', '300m_v4_moe_254k', '2b_a0.6b_mm_254k', '3b_loop')
     overrides = {}
     if not is_sized_preset or args.hidden_size != 384:
         overrides["hidden_size"] = args.hidden_size
@@ -394,7 +394,7 @@ def build_config(args):
         print(f"[train] ctx {args.ctx} -> {ctx} bytes (preset {args.preset} granularity {gran})")
     if ctx < 2 * gran:
         raise SystemExit(f"train.py: --ctx must be >= {2 * gran} bytes for preset {args.preset}")
-    cfg.max_position_embeddings = ctx // 3
+    cfg.max_position_embeddings = max(int(getattr(cfg, 'max_position_embeddings', 0)), ctx // 3)
     return cfg, ctx
 
 

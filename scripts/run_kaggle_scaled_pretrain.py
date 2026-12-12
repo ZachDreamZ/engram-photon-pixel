@@ -9,7 +9,7 @@ checkpoint auto-resume across Kaggle's 12-hour session boundary.
 Usage:
     python scripts/run_kaggle_scaled_pretrain.py \
         --preset 300m_v4_moe_254k \
-        --data-path /kaggle/working/data/sota_1gb.bin \
+        --data-path /kaggle/working/data/sota_1gb \
         --target-mb 1024 --steps 20000 \
         --out-dir /kaggle/working/runs/300m_v4_moe_254k_pretrain
 """
@@ -49,12 +49,12 @@ def build_commands(args: argparse.Namespace) -> tuple[Optional[list[str]], list[
     out_dir = Path(args.out_dir)
 
     stream_cmd: Optional[list[str]] = None
-    if not data_path.exists() or data_path.stat().st_size < int(args.target_mb * 0.9 * 1024 * 1024):
+    if not data_path.exists() or (data_path.is_dir() and not any(data_path.glob("*.txt"))) or (data_path.is_file() and data_path.stat().st_size < int(args.target_mb * 0.9 * 1024 * 1024)):
         stream_cmd = [
             sys.executable,
             "scripts/stream_sota_corpus.py",
-            "--out", str(data_path),
-            "--target-mb", str(args.target_mb),
+            "--out-dir", str(data_path),
+            "--total-mb", str(args.target_mb),
         ]
 
     resume_ckpt = find_latest_checkpoint(out_dir)
@@ -64,6 +64,7 @@ def build_commands(args: argparse.Namespace) -> tuple[Optional[list[str]], list[
         "train.py",
         "--preset", args.preset,
         "--data", str(data_path),
+        "--ext", ".txt",
         "--output-dir", str(out_dir),
         "--steps", str(args.steps),
         "--batch-size", str(args.batch_size),
@@ -88,7 +89,7 @@ def build_commands(args: argparse.Namespace) -> tuple[Optional[list[str]], list[
 def main() -> None:
     ap = argparse.ArgumentParser(description="Auto-resuming 2x T4 scaled pretraining launcher for HyperPixel-v4")
     ap.add_argument("--preset", type=str, default="300m_v4_moe_254k")
-    ap.add_argument("--data-path", type=str, default="/kaggle/working/data/sota_1gb.bin")
+    ap.add_argument("--data-path", type=str, default="/kaggle/working/data/sota_1gb")
     ap.add_argument("--target-mb", type=int, default=1024)
     ap.add_argument("--out-dir", type=str, default="/kaggle/working/runs/300m_v4_moe_254k_pretrain")
     ap.add_argument("--gpus", type=int, default=2)
