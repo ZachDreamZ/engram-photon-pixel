@@ -746,6 +746,7 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
     last_log_tokens = tokens_seen
     window_loss = 0.0
     window_steps = 0
+    consec_nonfinite = 0
     peak_vram = 0.0
     reset_peak_vram(backend)
 
@@ -846,10 +847,17 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
         step_lr = opt.adam.param_groups[0]["lr"] if opt.adam is not None else opt.muon_lr
 
         if nonfinite:
+            consec_nonfinite += 1
             opt.zero_grad(set_to_none=True)
             if is_master:
-                print(f"[train] step {step}: non-finite loss, skipped")
+                print(f"[train] step {step}: non-finite loss, skipped (streak={consec_nonfinite})")
+            if consec_nonfinite >= 20:
+                if is_master:
+                    bad_p = [n for n, p in raw_model.named_parameters() if not torch.isfinite(p).all()][:5]
+                    print(f"[train] ABORT: {consec_nonfinite} consecutive non-finite steps (bad_params={bad_p})")
+                raise SystemExit(1)
             continue
+        consec_nonfinite = 0
 
         if scaler is not None:
             if opt.muon is not None:
