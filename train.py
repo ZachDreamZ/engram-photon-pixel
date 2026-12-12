@@ -47,6 +47,9 @@ from pixel import (
     detect_device,
     get_amp_config,
     preset_config,
+    compute_chatml_assistant_mask,
+    DrGRPOTrainer,
+    load_rlvr_tasks,
 )
 
 LN2 = math.log(2.0)
@@ -141,6 +144,14 @@ def parse_args(argv=None):
                    help="joint flow-matching image generation loss weight when --mm-manifest is active")
     o.add_argument("--chunked-loss-bytes", type=int, default=1024,
                    help="pure-PyTorch chunked CE chunk size in bytes (0 = full logits)")
+    o.add_argument("--sft-mask-assistant", action="store_true",
+                   help="mask SFT cross-entropy loss to <|im_start|>assistant...<|im_end|> spans only")
+    o.add_argument("--rlvr-manifest", default="",
+                   help="JSONL manifest of {prompt, expected_tool, expected_args} for Dr. GRPO RLVR post-training")
+    o.add_argument("--rlvr-group-size", type=int, default=4, help="rollouts G per prompt in Dr. GRPO")
+    o.add_argument("--rlvr-max-pixels", type=int, default=48, help="max new RGB pixels (x3 bytes) per RLVR rollout")
+    o.add_argument("--rlvr-kl-beta", type=float, default=0.02, help="entropy/KL regularization coefficient in Dr. GRPO")
+    o.add_argument("--rlvr-constrain-tool", action="store_true", help="enforce byte-level JSON FSM inside <tool_call> during RLVR rollouts")
 
     r = p.add_argument_group("runtime")
     r.add_argument("--device", default="auto",
@@ -493,8 +504,10 @@ class _DDPForwardWrapper(nn.Module):
         rlp_weight: float = 0.0,
         images=None,
         image_gen_weight: float = 0.0,
+        sft_mask_assistant: bool = False,
     ):
         cfg = self.module.config
+        loss_mask = compute_chatml_assistant_mask(pixel_values) if sft_mask_assistant else None
         if rlp_weight > 0.0 and (num_loops or getattr(cfg, "coarse_loops", 1)) > 1:
             return self.module.compute_rlp_loss(
                 pixel_values=pixel_values,
@@ -504,6 +517,7 @@ class _DDPForwardWrapper(nn.Module):
                 z_loss=z_loss,
                 rlp_weight=rlp_weight,
                 images=images,
+                loss_mask=loss_mask,
             )
         loss = self.module(
             pixel_values=pixel_values,
@@ -512,6 +526,7 @@ class _DDPForwardWrapper(nn.Module):
             z_loss=z_loss,
             num_loops=num_loops,
             images=images,
+            loss_mask=loss_mask,
         ).loss
         if images is not None and image_gen_weight > 0.0 and getattr(self.module, "image_gen_enabled", False):
             loss = loss + float(image_gen_weight) * self.module.compute_image_flow_loss(pixel_values, images, num_loops=num_loops)
@@ -617,13 +632,17 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
             print(f"[train] --freeze-backbone active: {n_tr:,} trainable vision/connector params")
 
     # Distinct per-rank sampling seeds so DDP workers see different training slices
-    if args.mm_manifest:
+    rlvr_tasks = None
+    if getattr(args, "rlvr_manifest", ""):
+        rlvr_tasks = load_rlvr_tasks(args.rlvr_manifest)
+        corpus = None
+    elif args.mm_manifest:
         img_sz = args.image_size or int(getattr(cfg, "vision_image_size", 224))
         corpus = MultimodalCorpus(args.mm_manifest, args.ctx, img_sz, args.val_frac, args.seed + rank * 1009)
     elif args.data:
         corpus = ByteCorpus(load_corpus(args.data, args.ext), args.ctx, args.val_frac, args.seed + rank * 1009)
     else:
-        raise SystemExit("train.py: provide --data or --mm-manifest")
+        raise SystemExit("train.py: provide --data, --mm-manifest, or --rlvr-manifest")
     model.to(device)
 
     if not args.no_grad_checkpoint:
@@ -718,6 +737,29 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
     ema = None
     ema_start = wsd.cooldown_start if wsd is not None else int(args.steps * (1.0 - args.cooldown_frac))
 
+    if rlvr_tasks is not None:
+        rlvr_trainer = DrGRPOTrainer(
+            raw_model,
+            opt,
+            group_size=args.rlvr_group_size,
+            max_new_pixels=args.rlvr_max_pixels,
+            kl_beta=args.rlvr_kl_beta,
+            constrain_tool_call=args.rlvr_constrain_tool,
+        )
+        for step in range(start_step, args.steps):
+            task = rlvr_tasks[step % len(rlvr_tasks)]
+            stats = rlvr_trainer.step(task)
+            if is_master and args.log_every and (step + 1) % args.log_every == 0:
+                print(
+                    f"[rlvr] step {step + 1:>6}/{args.steps} | reward {stats['mean_reward']:.3f} "
+                    f"| loss {stats['loss']:.4f} | skipped={int(stats['skipped'])}"
+                )
+            if is_master and args.save_every and (step + 1) % args.save_every == 0:
+                save_checkpoint(raw_model, opt, cfg, args, step + 1, best_val, os.path.join(args.output_dir, "last"))
+        if is_master:
+            save_checkpoint(raw_model, opt, cfg, args, args.steps, best_val, os.path.join(args.output_dir, "last"))
+        return
+
     for step in range(start_step, args.steps):
         if wsd is not None:
             scale = wsd.get_lr_scale(step)
@@ -763,6 +805,7 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
                         rlp_weight=getattr(args, "rlp_weight", 0.0),
                         images=imgs,
                         image_gen_weight=getattr(args, "image_gen_weight", 0.0),
+                        sft_mask_assistant=getattr(args, "sft_mask_assistant", False),
                     ) / args.grad_accum
                 if not torch.isfinite(loss):
                     nonfinite = True

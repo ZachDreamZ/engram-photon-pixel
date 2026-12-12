@@ -172,31 +172,127 @@ def format_opc(row: dict[str, Any]) -> str | None:
     return "\n".join(parts) + "\n\n"
 
 
+
+def format_xlam(row: dict[str, Any]) -> str | None:
+    query = str(row.get("query", "")).strip()
+    tools = row.get("tools", "")
+    answers = row.get("answers", "")
+    if not query or not answers:
+        return None
+    if isinstance(tools, str):
+        tools_str = tools.strip()
+    else:
+        tools_str = json.dumps(tools, ensure_ascii=False)
+    try:
+        ans_obj = json.loads(answers) if isinstance(answers, str) else answers
+    except Exception:
+        return None
+    if not isinstance(ans_obj, list) or not ans_obj:
+        return None
+    calls = "\n".join(
+        f"<tool_call>\n{json.dumps({'name': c.get('name', ''), 'arguments': c.get('arguments', {})}, ensure_ascii=False)}\n</tool_call>"
+        for c in ans_obj if isinstance(c, dict) and c.get("name")
+    )
+    if not calls:
+        return None
+    sys_msg = f"You are a precise tool-calling assistant. Available tools:\n{tools_str}" if tools_str else "You are a precise tool-calling assistant."
+    return "\n".join([
+        chatml_turn("system", sys_msg),
+        chatml_turn("user", query),
+        chatml_turn("assistant", calls),
+    ]) + "\n\n"
+
+
+def format_xlam_irrelevance(row: dict[str, Any]) -> str | None:
+    query = str(row.get("query", "")).strip()
+    tools = row.get("tools", "")
+    if not query:
+        return None
+    tools_str = tools.strip() if isinstance(tools, str) else json.dumps(tools, ensure_ascii=False)
+    ans = str(row.get("answers", "")).strip()
+    if not ans or ans in ("[]", "null", "None"):
+        ans = "None of the available tools match this request, so I will answer directly without calling a tool."
+    sys_msg = (
+        f"You are a careful tool-calling assistant. Only call a tool when it directly solves the request.\nAvailable tools:\n{tools_str}"
+        if tools_str
+        else "You are a careful tool-calling assistant."
+    )
+    return "\n".join([
+        chatml_turn("system", sys_msg),
+        chatml_turn("user", query),
+        chatml_turn("assistant", ans),
+    ]) + "\n\n"
+
+
+def format_toolace(row: dict[str, Any]) -> str | None:
+    sys_msg = str(row.get("system", "")).strip()
+    convs = row.get("conversations")
+    if not isinstance(convs, list) or not convs:
+        return None
+    parts = [chatml_turn("system", sys_msg)] if sys_msg else []
+    role_map = {"system": "system", "human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant", "tool": "tool"}
+    for turn in convs:
+        if not isinstance(turn, dict):
+            continue
+        role = role_map.get(str(turn.get("from", "")).lower(), "user")
+        val = str(turn.get("value", "")).strip()
+        if not val:
+            continue
+        if role == "tool":
+            parts.append(chatml_turn("user", f"<tool_response>\n{val}\n</tool_response>"))
+        else:
+            parts.append(chatml_turn(role, val))
+    return ("\n".join(parts) + "\n\n") if len(parts) >= 2 else None
+
+
 FORMATTERS = {
     "hermes": format_hermes,
     "glaive": format_glaive,
     "smoltalk": format_smoltalk,
     "opc": format_opc,
+    "xlam": format_xlam,
+    "xlam_irrelevance": format_xlam_irrelevance,
+    "toolace": format_toolace,
 }
 
 
 AGENTIC_SPECS: list[dict[str, Any]] = [
     dict(
+        id="xlam_fc_60k",
+        name="Salesforce xLAM Function Calling 60k",
+        url_template="https://huggingface.co/api/datasets/Salesforce/xlam-function-calling-60k/parquet/default/train/{idx}.parquet",
+        max_shards=2,
+        out_filename="01_xlam_fc_60k.txt",
+        weight=0.25,
+        formatter="xlam",
+        cols=["query", "tools", "answers"],
+    ),
+    dict(
+        id="xlam_irrelevance",
+        name="xLAM Irrelevance 7.5k (No-Tool Abstention)",
+        url_template="https://huggingface.co/api/datasets/MadeAgents/xlam-irrelevance-7.5k/parquet/default/train/{idx}.parquet",
+        max_shards=1,
+        out_filename="02_xlam_irrelevance.txt",
+        weight=0.10,
+        formatter="xlam_irrelevance",
+        cols=["query", "tools", "answers"],
+    ),
+    dict(
+        id="toolace",
+        name="Team-ACE ToolACE (Complex Multi-Turn Schemas)",
+        url_template="https://huggingface.co/api/datasets/Team-ACE/ToolACE/parquet/default/train/{idx}.parquet",
+        max_shards=2,
+        out_filename="03_toolace.txt",
+        weight=0.15,
+        formatter="toolace",
+        cols=["system", "conversations"],
+    ),
+    dict(
         id="hermes_fc_multi",
         name="Hermes Function Calling (Multi-Turn)",
         url_template="https://huggingface.co/api/datasets/NousResearch/hermes-function-calling-v1/parquet/func_calling/train/{idx}.parquet",
         max_shards=1,
-        out_filename="01_hermes_fc_multi.txt",
-        weight=0.25,
-        formatter="hermes",
-        cols=["conversations"],
-    ),
-    dict(
-        id="hermes_fc_single",
-        name="Hermes Function Calling (Single-Turn)",
-        url_template="https://huggingface.co/api/datasets/NousResearch/hermes-function-calling-v1/parquet/func_calling_singleturn/train/{idx}.parquet",
-        max_shards=1,
-        out_filename="02_hermes_fc_single.txt",
+        out_filename="04_hermes_fc_multi.txt",
         weight=0.15,
         formatter="hermes",
         cols=["conversations"],
@@ -206,8 +302,8 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         name="Glaive Function Calling v2",
         url_template="https://huggingface.co/api/datasets/glaiveai/glaive-function-calling-v2/parquet/default/train/{idx}.parquet",
         max_shards=1,
-        out_filename="03_glaive_fc_v2.txt",
-        weight=0.25,
+        out_filename="05_glaive_fc_v2.txt",
+        weight=0.10,
         formatter="glaive",
         cols=["system", "chat"],
     ),
@@ -216,7 +312,7 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         name="OpenCoder SFT Stage-2 (Code + Tests)",
         url_template="https://huggingface.co/api/datasets/OpenCoder-LLM/opc-sft-stage2/parquet/educational_instruct/train/{idx}.parquet",
         max_shards=1,
-        out_filename="04_opc_sft_code.txt",
+        out_filename="06_opc_sft_code.txt",
         weight=0.15,
         formatter="opc",
         cols=["instruction", "output", "testcase"],
@@ -226,8 +322,8 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         name="SmolTalk Multi-Turn Reasoning & Code",
         url_template="https://huggingface.co/api/datasets/HuggingFaceTB/smoltalk/parquet/all/train/{idx}.parquet",
         max_shards=4,
-        out_filename="05_smoltalk_agentic.txt",
-        weight=0.20,
+        out_filename="07_smoltalk_agentic.txt",
+        weight=0.10,
         formatter="smoltalk",
         cols=["messages"],
     ),
@@ -287,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Stream HyperPixel-v3 Agentic Post-Training Corpus")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--total-mb", type=float, default=120.0)
-    ap.add_argument("--max-bytes", type=int, default=3800, help="Max episode length in bytes")
+    ap.add_argument("--max-bytes", type=int, default=16384, help="Max episode byte length (use 3800 for ctx=4032, 16384+ for 254k)")
     args = ap.parse_args(argv)
 
     os.makedirs(args.out_dir, exist_ok=True)

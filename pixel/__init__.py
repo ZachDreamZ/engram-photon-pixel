@@ -22,6 +22,16 @@ from .mintzero import (
     MultiSessionReport,
     MultiSessionOverlayTrainer,
 )
+from .posttrain import (
+    compute_chatml_assistant_mask,
+    ToolCallByteFSM,
+    RLVRTask,
+    DrGRPOTrainer,
+    extract_tool_calls,
+    verify_tool_call_rollout,
+    compute_dr_grpo_advantages,
+    load_rlvr_tasks,
+)
 
 __all__ = [
     "PixelConfig",
@@ -63,4 +73,12 @@ __all__ = [
     "MultiSessionConfig",
     "MultiSessionReport",
     "MultiSessionOverlayTrainer",
+    "compute_chatml_assistant_mask",
+    "ToolCallByteFSM",
+    "RLVRTask",
+    "DrGRPOTrainer",
+    "extract_tool_calls",
+    "verify_tool_call_rollout",
+    "compute_dr_grpo_advantages",
+    "load_rlvr_tasks",
 ]

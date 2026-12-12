@@ -94,6 +94,40 @@ CAULDRON_SUBSETS: list[tuple[str, float]] = [
 ]
 
 
+def format_cua_step(instruction: str, thought: str, action_name: str, action_args: dict[str, Any], history_steps: list[str] | None = None) -> str:
+    """Format a computer-use / web-browsing step into compact ChatML + <think> + <tool_call>."""
+    hist_txt = ""
+    if history_steps:
+        hist_txt = "Recent actions (last 30 max):\n" + "\n".join(history_steps[-30:]) + "\n\n"
+    call_json = json.dumps({"name": action_name, "arguments": action_args}, ensure_ascii=False)
+    assistant_body = (
+        f"<think>\n{thought.strip()}\n</think>\n<tool_call>\n{call_json}\n</tool_call>"
+        if thought.strip()
+        else f"<tool_call>\n{call_json}\n</tool_call>"
+    )
+    return "\n".join([
+        "<|im_start|>system\nYou are HyperPixel-MM, a computer-use and web-browsing agent. Inspect the current screenshot and emit one valid <tool_call>.\n<|im_end|>",
+        f"<|im_start|>user\n{hist_txt}Task: {instruction.strip()}\n<|im_end|>",
+        f"<|im_start|>assistant\n{assistant_body}\n<|im_end|>\n",
+    ])
+
+
+CUA_DATASETS: list[dict[str, Any]] = [
+    dict(
+        id="molmowebmix2",
+        name="MolmoWebMix2 (Visual Web Browsing)",
+        url="https://huggingface.co/api/datasets/allenai/MolmoWebMix2/parquet/default/train/0.parquet",
+        tool_name="computer_use",
+    ),
+    dict(
+        id="agentnet",
+        name="OpenCUA AgentNet (Desktop Computer Use)",
+        url="https://huggingface.co/api/datasets/xlangai/AgentNet/parquet/default/train/0.parquet",
+        tool_name="gui_action",
+    ),
+]
+
+
 def format_cauldron_texts(texts: list[dict[str, Any]]) -> str | None:
     if not isinstance(texts, list) or not texts:
         return None
@@ -114,6 +148,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--max-samples", type=int, default=4000)
     ap.add_argument("--image-size", type=int, default=224)
+    ap.add_argument("--include-cua", action="store_true", help="also stream MolmoWebMix2 web browsing + AgentNet desktop CUA pairs")
+    ap.add_argument("--cua-frac", type=float, default=0.35, help="fraction of --max-samples allocated to CUA/web trajectories")
     args = ap.parse_args(argv)
 
     img_dir = os.path.join(args.out_dir, "images")
@@ -157,6 +193,51 @@ def main(argv: list[str] | None = None) -> int:
                     count += 1
                     got += 1
             print(f"  -> {subset}: {got} pairs", flush=True)
+
+        if args.include_cua:
+            cua_budget = max(2, int(args.max_samples * args.cua_frac))
+            per_cua = max(1, cua_budget // len(CUA_DATASETS))
+            for spec in CUA_DATASETS:
+                got = 0
+                print(f"[{spec['name']}] target {per_cua} pairs ...", flush=True)
+                try:
+                    pf = pq.ParquetFile(HTTPRangeFile(spec["url"]))
+                except Exception as exc:
+                    print(f"  [warn] {spec['id']} unavailable ({exc})", flush=True)
+                    continue
+                schema_cols = set(pf.schema_arrow.names)
+                read_cols = [c for c in ("images", "image", "instruction", "task", "messages", "conversations", "steps") if c in schema_cols]
+                if not read_cols:
+                    continue
+                for rg_idx in range(pf.num_row_groups):
+                    if got >= per_cua:
+                        break
+                    tbl = pf.read_row_group(rg_idx, columns=read_cols)
+                    col_data = {c: tbl[c].to_pylist() for c in read_cols}
+                    n_rows = len(col_data[read_cols[0]])
+                    for r_i in range(n_rows):
+                        if got >= per_cua:
+                            break
+                        row = {c: col_data[c][r_i] for c in read_cols}
+                        im_raw = row.get("image") or (row.get("images")[0] if isinstance(row.get("images"), list) and row.get("images") else None)
+                        im_bytes = im_raw.get("bytes") if isinstance(im_raw, dict) else (im_raw if isinstance(im_raw, (bytes, bytearray)) else None)
+                        if not im_bytes:
+                            continue
+                        inst = str(row.get("instruction") or row.get("task") or "").strip()
+                        if not inst:
+                            continue
+                        chat = format_cua_step(inst, "Inspecting current screen state.", spec["tool_name"], {"action": "step"})
+                        try:
+                            with Image.open(io.BytesIO(im_bytes)) as im:
+                                im = im.convert("RGB").resize((args.image_size, args.image_size), Image.BICUBIC)
+                                out_img = os.path.join(img_dir, f"{spec['id']}_{count:06d}.jpg")
+                                im.save(out_img, format="JPEG", quality=92)
+                        except Exception:
+                            continue
+                        mf.write(json.dumps({"image": out_img, "text": chat}) + "\n")
+                        count += 1
+                        got += 1
+                print(f"  -> {spec['id']}: {got} pairs", flush=True)
 
     print(f"[DONE] Multimodal corpus: {count} pairs -> {manifest_path}", flush=True)
     return 0
