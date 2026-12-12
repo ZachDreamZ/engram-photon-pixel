@@ -9,7 +9,7 @@ checkpoint auto-resume across Kaggle's 12-hour session boundary.
 Usage:
     python scripts/run_kaggle_scaled_pretrain.py \
         --preset 300m_v4_moe_254k \
-        --data-path /kaggle/working/data/sota_1gb \
+        --data-path /kaggle/working/data/sota_1gb.bin \
         --target-mb 1024 --steps 20000 \
         --out-dir /kaggle/working/runs/300m_v4_moe_254k_pretrain
 """
@@ -64,7 +64,6 @@ def build_commands(args: argparse.Namespace) -> tuple[Optional[list[str]], list[
         "train.py",
         "--preset", args.preset,
         "--data", str(data_path),
-        "--ext", ".txt",
         "--output-dir", str(out_dir),
         "--steps", str(args.steps),
         "--batch-size", str(args.batch_size),
@@ -79,7 +78,7 @@ def build_commands(args: argparse.Namespace) -> tuple[Optional[list[str]], list[
         "--cautious-wd",
         "--compile",
     ]
-    if args.no_grad_checkpoint:
+    if not args.grad_checkpoint:
         train_cmd.append("--no-grad-checkpoint")
     if resume_ckpt is not None:
         train_cmd.extend(["--resume", str(resume_ckpt)])
@@ -94,8 +93,8 @@ def main() -> None:
     ap.add_argument("--out-dir", type=str, default="/kaggle/working/runs/300m_v4_moe_254k_pretrain")
     ap.add_argument("--gpus", type=int, default=2)
     ap.add_argument("--steps", type=int, default=20000)
-    ap.add_argument("--batch-size", type=int, default=2)
-    ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--ctx-bytes", type=int, default=1536)
     ap.add_argument("--lr-muon", type=float, default=0.03)
     ap.add_argument("--lr-adam", type=float, default=2e-3)
@@ -103,7 +102,7 @@ def main() -> None:
     ap.add_argument("--z-loss", type=float, default=1e-4)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--eval-every", type=int, default=500)
-    ap.add_argument("--no-grad-checkpoint", action="store_true")
+    ap.add_argument("--grad-checkpoint", action="store_true", help="enable activation checkpointing (off by default to saturate T4 speed)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
