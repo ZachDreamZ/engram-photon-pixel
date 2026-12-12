@@ -933,6 +933,18 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     pool_size=int(getattr(config, "vision_pool_size", 2)),
                     eps=config.layer_norm_eps,
                 )
+            self.audio_enabled = bool(getattr(config, "audio_enabled", False))
+            if self.audio_enabled:
+                from .vision import AudioPatchEncoder
+                self.audio_encoder = AudioPatchEncoder(
+                    d_lm=h,
+                    patch_samples=int(getattr(config, "audio_patch_samples", 320)),
+                    hidden_size=int(getattr(config, "audio_hidden_size", 256)),
+                    num_layers=int(getattr(config, "audio_num_layers", 2)),
+                    num_heads=int(getattr(config, "audio_num_heads", 4)),
+                    max_patches=int(getattr(config, "audio_max_patches", 1024)),
+                    eps=config.layer_norm_eps,
+                )
             self.dflash_enabled = bool(getattr(config, "dflash_enabled", False))
             if self.dflash_enabled:
                 from .dflash import DFlash2Drafter
@@ -1254,13 +1266,44 @@ class PixelForCausalLM(PixelPreTrainedModel):
         if images.ndim == 5:
             b, n_img, c, h_img, w_img = images.shape
             h_cat, gh, gw = self.vision_encoder(images.reshape(b * n_img, c, h_img, w_img))
-            vis = self.vision_connector(h_cat, gh, gw)
+            vis = self.vision_connector(h_cat, gh, gw, num_views=n_img)
             return vis.reshape(b, n_img * vis.size(1), vis.size(2))
         raise ValueError(f"Expected images [B,3,H,W] or [B,N,3,H,W], got {tuple(images.shape)}")
 
-    def _forward_hyperpixel(self, pixel_values, return_hidden_for_loss=False, num_loops=None, images=None):
+    def encode_video(self, video):
+        """Encode [B, T_vid, 3, H, W] or [T_vid, 3, H, W] video frames into [B, N_vid, H_lm] prefix tokens."""
+        if not getattr(self, "vision_enabled", False):
+            raise ValueError("video passed to PixelForCausalLM, but config.vision_enabled is False")
+        if video.ndim == 4:
+            video = video.unsqueeze(0)
+        if video.ndim != 5:
+            raise ValueError(f"Expected video [B,T,3,H,W] or [T,3,H,W], got {tuple(video.shape)}")
+        b, t_vid, c, h_img, w_img = video.shape
+        h_cat, gh, gw = self.vision_encoder(video.reshape(b * t_vid, c, h_img, w_img))
+        vid = self.vision_connector(h_cat, gh, gw, num_views=t_vid, is_video=True)
+        return vid.reshape(b, t_vid * vid.size(1), vid.size(2))
+
+    def encode_audio(self, audio):
+        """Encode [B, N_samples] or [B, C, N_samples] 16 kHz audio into [B, N_aud, H_lm] prefix tokens."""
+        if not getattr(self, "audio_enabled", False):
+            raise ValueError("audio passed to PixelForCausalLM, but config.audio_enabled is False")
+        return self.audio_encoder(audio)
+
+    def _encode_mm_prefix(self, images=None, video=None, audio=None):
+        parts = []
+        if images is not None and getattr(self, "vision_enabled", False):
+            parts.append(self.encode_images(images))
+        if video is not None and getattr(self, "vision_enabled", False):
+            parts.append(self.encode_video(video))
+        if audio is not None and getattr(self, "audio_enabled", False):
+            parts.append(self.encode_audio(audio))
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+
+    def _forward_hyperpixel(self, pixel_values, return_hidden_for_loss=False, num_loops=None, images=None, video=None, audio=None):
         b, t, _ = pixel_values.shape
-        vis_prefix = self.encode_images(images) if (images is not None and getattr(self, "vision_enabled", False)) else None
+        vis_prefix = self._encode_mm_prefix(images=images, video=video, audio=audio)
         mp = self.macro_patch
         d = self.d_local
         h = self.config.hidden_size
@@ -1521,6 +1564,8 @@ class PixelForCausalLM(PixelPreTrainedModel):
         mtp_weight: float = 0.2,
         dms_weight: float = 0.01,
         images=None,
+        video=None,
+        audio=None,
         loss_mask=None,
         **kwargs,
     ):
@@ -1543,7 +1588,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             if labels is not None and chunked_loss_bytes > 0:
                 if labels.shape != pixel_values.shape:
                     raise ValueError("labels must match pixel_values")
-                fused_hist = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops, images=images)
+                fused_hist = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops, images=images, video=video, audio=audio)
                 if t > 1 and fused_hist is not None:
                     targets = labels[:, 1:].round().clamp(0, 255).long()
                     if loss_mask is not None:
@@ -1570,8 +1615,8 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 return CausalLMOutput(loss=loss, logits=None)
             fused_for_mtp = None
             if labels is not None and getattr(self, "mtp_horizon", 0) > 0 and t > 1:
-                fused_for_mtp = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops, images=images)
-            logits = self._forward_hyperpixel(pixel_values, num_loops=num_loops, images=images)
+                fused_for_mtp = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops, images=images, video=video, audio=audio)
+            logits = self._forward_hyperpixel(pixel_values, num_loops=num_loops, images=images, video=video, audio=audio)
 
         loss = None
         if labels is not None:
@@ -1691,7 +1736,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return logits, l_seq[0], bufs_cat
 
     @torch.no_grad()
-    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None, constrain_tool_call=False):
+    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None, video=None, audio=None, constrain_tool_call=False, constrain_utf8=False):
         """Bit-exact O(1)-local + L/18 (2-level) or L/36 (3-level) KV-cached autoregressive generation."""
         b, t0, _ = out.shape
         mp, c2, c3 = self.macro_patch, self.coarse_chunk, self.level3_chunk
@@ -1723,7 +1768,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             x_loc = blk(x_loc)
         l_all = self.local_norm(x_loc)
 
-        vis_prefix = self.encode_images(images) if (images is not None and getattr(self, "vision_enabled", False)) else None
+        vis_prefix = self._encode_mm_prefix(images=images, video=video, audio=audio)
         n_vis = vis_prefix.size(1) if vis_prefix is not None else 0
         m1 = t0 // mp
         m2 = m1 // c2
@@ -1816,7 +1861,11 @@ class PixelForCausalLM(PixelPreTrainedModel):
         if constrain_tool_call and b == 1:
             from .posttrain import ToolCallByteFSM
             tool_fsm = ToolCallByteFSM(flat_b[0].tolist())
-        use_spec = bool(speculative and b == 1 and min_p <= 0.0 and not adaptive_temp and tte_alpha <= 0.0 and not ban_nul and tool_fsm is None)
+        utf8_fsm = None
+        if constrain_utf8 and b == 1:
+            from .encoding import UTF8TransitionFSM
+            utf8_fsm = UTF8TransitionFSM(flat_b[0].tolist())
+        use_spec = bool(speculative and b == 1 and min_p <= 0.0 and not adaptive_temp and tte_alpha <= 0.0 and not ban_nul and tool_fsm is None and utf8_fsm is None)
         suffix_idx = _SuffixIndex(flat_b[0].tolist()) if use_spec else None
         tte_mem = None
         tte_hist = None
@@ -1971,9 +2020,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
                     scores = tte_mem.bias_logits(tte_hist, scores)
                 if tool_fsm is not None:
                     scores = tool_fsm.mask_logits(scores)
+                if utf8_fsm is not None:
+                    rem_b = 3 * (max_new_pixels - step_p) - ch - 1
+                    scores = utf8_fsm.mask_logits(scores, remaining_bytes=rem_b)
                 tok = self._sample_byte(scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
                 if tool_fsm is not None:
                     tool_fsm.advance(int(tok[0].item()))
+                if utf8_fsm is not None:
+                    utf8_fsm.advance(int(tok[0].item()))
                 if tte_mem is not None:
                     b_val = int(tok[0].item())
                     surp = -float(F.log_softmax(scores[0], dim=-1)[b_val].item())
@@ -2039,27 +2093,40 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return torch.cat([out, torch.stack(generated, dim=1)], dim=1)
 
     @torch.no_grad()
-    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None, constrain_tool_call=False):
+    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None, video=None, audio=None, constrain_tool_call=False, constrain_utf8=False):
         self.eval()
         out = pixel_values.unsqueeze(0) if pixel_values.ndim == 2 else pixel_values.clone()
         b = out.size(0)
         max_ctx = self.config.max_position_embeddings
 
         if use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2 and out.size(1) >= 1:
-            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images, constrain_tool_call=constrain_tool_call)
+            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images, video=video, audio=audio, constrain_tool_call=constrain_tool_call, constrain_utf8=constrain_utf8)
 
-        for _ in range(max_new_pixels):
+        utf8_fsm = None
+        if constrain_utf8 and b == 1:
+            from .encoding import UTF8TransitionFSM
+            utf8_fsm = UTF8TransitionFSM(out[0].round().clamp(0, 255).long().reshape(-1).tolist())
+
+        for step_u in range(max_new_pixels):
             if self.architecture == "legacy":
                 scores = self(pixel_values=out[:, -max_ctx:]).logits[:, -1]
-                nxt = torch.stack(
-                    [self._sample_byte(scores[:, c], temperature, top_k, ban_nul=ban_nul) for c in range(3)],
-                    dim=-1,
-                ).unsqueeze(1)
+                ch_bytes = []
+                for c in range(3):
+                    sc = utf8_fsm.mask_logits(scores[:, c], remaining_bytes=3 * (max_new_pixels - step_u) - c - 1) if utf8_fsm is not None else scores[:, c]
+                    bt = self._sample_byte(sc, temperature, top_k, ban_nul=ban_nul)
+                    if utf8_fsm is not None:
+                        utf8_fsm.advance(int(bt[0].item()))
+                    ch_bytes.append(bt)
+                nxt = torch.stack(ch_bytes, dim=-1).unsqueeze(1)
                 out = torch.cat((out, nxt.to(out.dtype)), dim=1)
             else:
                 ctx = out[:, -max_ctx:]
-                r_scores = self(pixel_values=ctx, num_loops=num_loops, images=images).logits[:, -1, 0]
+                r_scores = self(pixel_values=ctx, num_loops=num_loops, images=images, video=video, audio=audio).logits[:, -1, 0]
+                if utf8_fsm is not None:
+                    r_scores = utf8_fsm.mask_logits(r_scores, remaining_bytes=3 * (max_new_pixels - step_u) - 1)
                 r_byte = self._sample_byte(r_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
+                if utf8_fsm is not None:
+                    utf8_fsm.advance(int(r_byte[0].item()))
 
                 nxt = torch.zeros((b, 1, 3), dtype=out.dtype, device=out.device)
                 nxt[:, 0, 0] = r_byte.to(out.dtype)
@@ -2067,13 +2134,17 @@ class PixelForCausalLM(PixelPreTrainedModel):
 
                 for c in (1, 2):
                     ctx = out[:, -max_ctx:]
-                    c_scores = self(pixel_values=ctx, num_loops=num_loops, images=images).logits[:, -2, c]
+                    c_scores = self(pixel_values=ctx, num_loops=num_loops, images=images, video=video, audio=audio).logits[:, -2, c]
+                    if utf8_fsm is not None:
+                        c_scores = utf8_fsm.mask_logits(c_scores, remaining_bytes=3 * (max_new_pixels - step_u) - c - 1)
                     c_byte = self._sample_byte(c_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
+                    if utf8_fsm is not None:
+                        utf8_fsm.advance(int(c_byte[0].item()))
                     out[:, -1, c] = c_byte.to(out.dtype)
         return out
 
     @torch.no_grad()
-    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=True, num_loops=None, images=None, constrain_tool_call=False):
+    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=True, num_loops=None, images=None, video=None, audio=None, constrain_tool_call=False, constrain_utf8=True):
         from .encoding import encode_text, decode_pixels
 
         prefix = encode_text(prompt).float().unsqueeze(0).to(next(self.parameters()).device)
@@ -2081,7 +2152,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             self.generate_pixels(
                 prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant,
                 speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images,
-                constrain_tool_call=constrain_tool_call,
+                video=video, audio=audio, constrain_tool_call=constrain_tool_call, constrain_utf8=constrain_utf8,
             )[0],
             errors="replace",
         )
