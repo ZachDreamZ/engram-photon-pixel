@@ -61,8 +61,12 @@ def parse_args(argv=None):
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     d = p.add_argument_group("data")
-    d.add_argument("--data", nargs="+", required=True,
+    d.add_argument("--data", nargs="*", default=[],
                    help="text/code files or glob patterns (raw bytes, no tokenizer)")
+    d.add_argument("--mm-manifest", default="",
+                   help="JSONL manifest of {image, text} pairs for multimodal text+image training")
+    d.add_argument("--image-size", type=int, default=0,
+                   help="override square image resolution for --mm-manifest (0 = config.vision_image_size)")
     d.add_argument("--ctx", type=int, default=4096,
                    help="context length in BYTES per sample (rounded down to the preset granularity)")
     d.add_argument("--val-frac", type=float, default=0.02,
@@ -74,7 +78,7 @@ def parse_args(argv=None):
 
     m = p.add_argument_group("model")
     m.add_argument("--preset", default="l72",
-                   choices=["l72", "l48", "l36", "l18", "l72_loop", "l36_loop", "50m_loop", "50m_l18", "50m_l12", "100m_loop", "300m_loop", "3b_loop"],
+                   choices=["l72", "l48", "l36", "l18", "l72_loop", "l36_loop", "50m_loop", "50m_l18", "50m_l18_mm", "50m_mm_254k", "50m_l12", "100m_loop", "300m_loop", "2b_a0.6b_mm_254k", "3b_loop"],
                    help="verified KV-cache / HyperPixel-Loop preset")
     m.add_argument("--hidden-size", type=int, default=384)
     m.add_argument("--layers", type=int, default=6)
@@ -129,6 +133,10 @@ def parse_args(argv=None):
     o.add_argument("--min-lr-frac", type=float, default=0.05, help="cosine floor as a fraction of peak LR")
     o.add_argument("--switch-at", type=float, default=0.0,
                    help="Muon -> AdamW river-valley switch at this fraction of steps (0 disables)")
+    o.add_argument("--freeze-backbone", action="store_true",
+                   help="freeze text/coarse backbone and train only vision_encoder + vision_connector + image_flow_head (Stage-1 alignment)")
+    o.add_argument("--image-gen-weight", type=float, default=0.0,
+                   help="joint flow-matching image generation loss weight when --mm-manifest is active")
     o.add_argument("--chunked-loss-bytes", type=int, default=1024,
                    help="pure-PyTorch chunked CE chunk size in bytes (0 = full logits)")
 
@@ -146,6 +154,7 @@ def parse_args(argv=None):
     c = p.add_argument_group("checkpointing & logging")
     c.add_argument("--output-dir", default="./runs/photon")
     c.add_argument("--resume", default="", help="checkpoint directory to resume from")
+    c.add_argument("--init-from", default="", help="checkpoint directory to initialize weights+config from (fresh optimizer/step=0 for post-training)")
     c.add_argument("--save-every", type=int, default=500)
     c.add_argument("--log-every", type=int, default=10)
     c.add_argument("--eval-every", type=int, default=250, help="0 disables validation")
@@ -226,6 +235,57 @@ class ByteCorpus:
         return [self._crop(self.val, grid[i * batch:(i + 1) * batch]) for i in range(n_batches)]
 
 
+class MultimodalCorpus:
+    """Paired (image, text) sampler from JSONL manifest {image, text} -> ([B, T, 3], [B, 3, H, W])."""
+
+    def __init__(self, manifest_path, ctx_bytes, image_size, val_frac, seed):
+        assert ctx_bytes % 3 == 0
+        self.ctx = int(ctx_bytes)
+        self.image_size = int(image_size)
+        rows = []
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if os.path.isfile(rec["image"]) and rec.get("text"):
+                    rows.append((rec["image"], rec["text"]))
+        if len(rows) < 2:
+            raise SystemExit(f"train.py: --mm-manifest {manifest_path!r} needs >= 2 valid rows")
+        n_val = max(1, int(len(rows) * val_frac))
+        self.train_rows = rows[:-n_val] if len(rows) > n_val else rows
+        self.val_rows = rows[-n_val:]
+        self.gen = torch.Generator().manual_seed(seed)
+
+    def _load_pair(self, img_path, text):
+        from PIL import Image
+        with Image.open(img_path) as im:
+            im = im.convert("RGB").resize((self.image_size, self.image_size), Image.BICUBIC)
+            arr = np.asarray(im, dtype=np.uint8).copy()
+        img_t = torch.from_numpy(arr).permute(2, 0, 1).float()
+        raw = text.encode("utf-8", errors="ignore").replace(b"\x00", b"")
+        if len(raw) >= self.ctx:
+            b = raw[:self.ctx]
+        else:
+            b = (raw + b"\n" * (self.ctx - len(raw)))[:self.ctx]
+        pix = torch.from_numpy(np.frombuffer(b, dtype=np.uint8).copy()).view(self.ctx // 3, 3).float()
+        return pix, img_t
+
+    def sample(self, batch):
+        idx = torch.randint(0, len(self.train_rows), (batch,), generator=self.gen).tolist()
+        pairs = [self._load_pair(*self.train_rows[i]) for i in idx]
+        return torch.stack([p[0] for p in pairs]), torch.stack([p[1] for p in pairs])
+
+    def val_batches(self, batch, n_batches):
+        out = []
+        n = len(self.val_rows)
+        for bi in range(n_batches):
+            pairs = [self._load_pair(*self.val_rows[(bi * batch + j) % n]) for j in range(batch)]
+            out.append((torch.stack([p[0] for p in pairs]), torch.stack([p[1] for p in pairs])))
+        return out
+
+
 # --------------------------------------------------------------------------- #
 # Model / optimizer / schedule helpers
 # --------------------------------------------------------------------------- #
@@ -254,7 +314,7 @@ def preset_granularity(cfg):
 
 
 def build_config(args):
-    is_sized_preset = args.preset.lower() in ("50m_loop", "50m_l18", "50m_l12", "100m_loop", "300m_loop", "3b_loop")
+    is_sized_preset = args.preset.lower() in ("50m_loop", "50m_l18", "50m_l18_mm", "50m_mm_254k", "50m_l12", "100m_loop", "300m_loop", "2b_a0.6b_mm_254k", "3b_loop")
     overrides = {}
     if not is_sized_preset or args.hidden_size != 384:
         overrides["hidden_size"] = args.hidden_size
@@ -427,6 +487,8 @@ class _DDPForwardWrapper(nn.Module):
         z_loss: float,
         num_loops=None,
         rlp_weight: float = 0.0,
+        images=None,
+        image_gen_weight: float = 0.0,
     ):
         cfg = self.module.config
         if rlp_weight > 0.0 and (num_loops or getattr(cfg, "coarse_loops", 1)) > 1:
@@ -437,24 +499,32 @@ class _DDPForwardWrapper(nn.Module):
                 chunked_loss_bytes=chunked_loss_bytes,
                 z_loss=z_loss,
                 rlp_weight=rlp_weight,
+                images=images,
             )
-        return self.module(
+        loss = self.module(
             pixel_values=pixel_values,
             labels=labels,
             chunked_loss_bytes=chunked_loss_bytes,
             z_loss=z_loss,
             num_loops=num_loops,
+            images=images,
         ).loss
+        if images is not None and image_gen_weight > 0.0 and getattr(self.module, "image_gen_enabled", False):
+            loss = loss + float(image_gen_weight) * self.module.compute_image_flow_loss(pixel_values, images, num_loops=num_loops)
+        return loss
 
 @torch.no_grad()
 def evaluate(model, corpus, args, device, amp_ctx):
     model.eval()
     batches = corpus.val_batches(args.batch_size, args.eval_batches)
     total, n = 0.0, 0
-    for x in batches:
-        x = x.to(device, non_blocking=True)
+    for item in batches:
+        if isinstance(item, tuple):
+            x, imgs = item[0].to(device, non_blocking=True), item[1].to(device, non_blocking=True)
+        else:
+            x, imgs = item.to(device, non_blocking=True), None
         with amp_ctx():
-            loss = model(pixel_values=x, labels=x, chunked_loss_bytes=args.chunked_loss_bytes).loss
+            loss = model(pixel_values=x, labels=x, chunked_loss_bytes=args.chunked_loss_bytes, images=imgs).loss
         total += float(loss.detach())
         n += 1
     model.train()
@@ -500,18 +570,56 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
 
     resume_state = None
     if args.resume:
+        if args.init_from:
+            raise ValueError("Cannot pass both --resume and --init-from")
         resume_state = read_checkpoint(args.resume)
         cfg = PixelConfig.from_dict(resume_state["model_config"])
         args.ctx = cfg.max_position_embeddings * 3
         model = PixelForCausalLM.from_pretrained(args.resume)
         if is_master:
             print(f"[train] resumed weights+config from {args.resume}")
+    elif args.init_from:
+        cfg = PixelConfig.from_pretrained(args.init_from)
+        if (args.preset.lower() in ("50m_l18_mm", "50m_mm_254k") or bool(args.mm_manifest)) and not getattr(cfg, "vision_enabled", False):
+            mm_cfg = preset_config("50m_mm_254k" if args.preset.lower() == "50m_mm_254k" else "50m_l18_mm")
+            for k in ("vision_enabled", "vision_hidden_size", "vision_num_layers", "vision_num_heads",
+                      "vision_intermediate_size", "vision_patch_size", "vision_pool_size", "vision_image_size",
+                      "image_gen_enabled", "image_gen_size", "image_gen_patch_size", "image_gen_dim",
+                      "image_gen_layers", "image_gen_heads"):
+                setattr(cfg, k, getattr(mm_cfg, k))
+            if args.image_size > 0:
+                cfg.vision_image_size = int(args.image_size)
+        args.ctx = cfg.max_position_embeddings * 3
+        model = PixelForCausalLM(cfg)
+        sf_path = os.path.join(args.init_from, "model.safetensors")
+        if os.path.isfile(sf_path):
+            from safetensors.torch import load_file
+            sd = load_file(sf_path)
+        else:
+            sd = torch.load(os.path.join(args.init_from, "pytorch_model.bin"), map_location="cpu", weights_only=True)
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        if is_master:
+            print(f"[train] initialized from {args.init_from} (missing={len(missing)}, unexpected={len(unexpected)})")
     else:
         cfg, args.ctx = build_config(args)
         model = PixelForCausalLM(cfg)
 
+    if args.freeze_backbone:
+        for name, p in model.named_parameters():
+            if not (name.startswith("vision_encoder.") or name.startswith("vision_connector.") or name.startswith("image_flow_head.")):
+                p.requires_grad_(False)
+        if is_master:
+            n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            print(f"[train] --freeze-backbone active: {n_tr:,} trainable vision/connector params")
+
     # Distinct per-rank sampling seeds so DDP workers see different training slices
-    corpus = ByteCorpus(load_corpus(args.data, args.ext), args.ctx, args.val_frac, args.seed + rank * 1009)
+    if args.mm_manifest:
+        img_sz = args.image_size or int(getattr(cfg, "vision_image_size", 224))
+        corpus = MultimodalCorpus(args.mm_manifest, args.ctx, img_sz, args.val_frac, args.seed + rank * 1009)
+    elif args.data:
+        corpus = ByteCorpus(load_corpus(args.data, args.ext), args.ctx, args.val_frac, args.seed + rank * 1009)
+    else:
+        raise SystemExit("train.py: provide --data or --mm-manifest")
     model.to(device)
 
     if not args.no_grad_checkpoint:
@@ -629,7 +737,13 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
         step_loss, step_lr = 0.0, 0.0
         nonfinite = False
         for micro_i in range(args.grad_accum):
-            x = corpus.sample(args.batch_size).to(device, non_blocking=True)
+            batch_item = corpus.sample(args.batch_size)
+            if isinstance(batch_item, tuple):
+                x = batch_item[0].to(device, non_blocking=True)
+                imgs = batch_item[1].to(device, non_blocking=True)
+            else:
+                x = batch_item.to(device, non_blocking=True)
+                imgs = None
             k_cur = None
             if getattr(args, "mixed_loops", False) and getattr(cfg, "coarse_loops", 1) > 1:
                 k_cur = 1 + ((step * args.grad_accum + micro_i) % cfg.coarse_loops)
@@ -643,6 +757,8 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
                         z_loss=args.z_loss,
                         num_loops=k_cur,
                         rlp_weight=getattr(args, "rlp_weight", 0.0),
+                        images=imgs,
+                        image_gen_weight=getattr(args, "image_gen_weight", 0.0),
                     ) / args.grad_accum
                 if not torch.isfinite(loss):
                     nonfinite = True
