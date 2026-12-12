@@ -297,7 +297,7 @@ def run_matched_ablation(
     train_bytes = raw_bytes[:split]
     val_bytes = raw_bytes[split:] if len(raw_bytes) - split >= ctx_bytes else raw_bytes[-ctx_bytes * 2 :]
 
-    is_sized = preset.lower() in ("50m_loop", "100m_loop", "300m_loop", "3b_loop")
+    is_sized = preset.lower() in ("50m_loop", "50m_l18", "50m_l12", "100m_loop", "300m_loop", "3b_loop")
     base_ov = {} if is_sized else dict(hidden_size=hidden_size, num_hidden_layers=layers, num_attention_heads=heads, intermediate_size=hidden_size * 3)
 
     variants = {

@@ -49,6 +49,7 @@ class PixelConfig(PretrainedConfig):
         coarse_adaptive_halt=False,
         coarse_halt_threshold=0.99,
         coarse_ponder_weight=0.01,
+        adaptive_pool=False,
         **kwargs,
     ):
         if channels != 3:
@@ -130,4 +131,5 @@ class PixelConfig(PretrainedConfig):
         self.coarse_adaptive_halt = bool(coarse_adaptive_halt)
         self.coarse_halt_threshold = float(coarse_halt_threshold)
         self.coarse_ponder_weight = float(coarse_ponder_weight)
+        self.adaptive_pool = bool(adaptive_pool)
         super().__init__(**kwargs)

@@ -118,3 +118,57 @@ def test_eval_benchmark_checkpoint_ablation_and_phase_shift_needle():
         assert "max_phase_gap_bpb" in nrep
         nmd = format_needle_markdown(nrep)
         assert "Phase-Shift Needle" in nmd
+
+
+def test_50m_l12_and_50m_l18_presets_and_adaptive_pool_invariants():
+    for name in ("50m_l18", "50m_l12"):
+        cfg = preset_config(name)
+        n = estimate_num_params(cfg)
+        assert 44_000_000 <= n <= 56_000_000, f"{name} out of band: {n:,}"
+        assert cfg.adaptive_pool is True
+        assert cfg.level3_chunk == 1
+
+    # Causality, step-1 grad flow, and bit-exact cached vs uncached decode for L/12 and L/36
+    for mp, c2, c3 in [(2, 2, 1), (3, 2, 1), (3, 2, 2)]:
+        torch.manual_seed(7)
+        cfg = preset_config(
+            "l36_loop",
+            macro_patch=mp,
+            coarse_chunk=c2,
+            level3_chunk=c3,
+            adaptive_pool=True,
+            hidden_size=48,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            intermediate_size=144,
+            local_hidden_size=32,
+            coarse_loops=2,
+        )
+        model = PixelForCausalLM(cfg).train()
+        px = torch.randint(0, 256, (1, 24, 3), dtype=torch.float32)
+
+        # 1. Step-1 gradient flow into salience pooling parameters
+        loss = model(pixel_values=px, labels=px).loss
+        assert torch.isfinite(loss)
+        loss.backward()
+        assert model.macro_salience.weight.grad is not None and model.macro_salience.weight.grad.abs().sum() > 0
+        assert model.macro_pool_proj.weight.grad is not None and model.macro_pool_proj.weight.grad.abs().sum() > 0
+        assert model.chunk_salience.weight.grad is not None and model.chunk_salience.weight.grad.abs().sum() > 0
+        assert model.chunk_pool_proj.weight.grad is not None and model.chunk_pool_proj.weight.grad.abs().sum() > 0
+        if c3 >= 2:
+            assert model.l3_salience.weight.grad is not None and model.l3_salience.weight.grad.abs().sum() > 0
+
+        # 2. Strict causality (0.000000 future leakage)
+        model.eval()
+        with torch.no_grad():
+            px2 = px.clone()
+            px2[:, 15:, :] = (px2[:, 15:, :] + 77) % 256
+            out1 = model(pixel_values=px).logits[:, :14]
+            out2 = model(pixel_values=px2).logits[:, :14]
+            assert torch.allclose(out1, out2, atol=1e-5), f"Causality leak for ({mp},{c2},{c3})"
+
+            # 3. Bit-exact cached vs uncached greedy generation across chunk boundaries
+            prompt = px[:, :13, :]
+            g_cached = model.generate_pixels(prompt, max_new_pixels=14, temperature=0.0, use_cache=True, speculative=True)
+            g_uncached = model.generate_pixels(prompt, max_new_pixels=14, temperature=0.0, use_cache=False, speculative=False)
+            assert torch.equal(g_cached, g_uncached), f"Cached vs uncached mismatch for ({mp},{c2},{c3})"
