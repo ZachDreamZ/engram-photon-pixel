@@ -154,13 +154,15 @@ class VisionLanguageConnector(nn.Module):
         self.w3 = nn.Linear(swiglu_dim, d_lm, bias=False)
         self.out_norm = RMSNorm(d_lm, eps=eps)
 
-        # Learnable <im_start> and <im_end> boundary embeddings
+        # Learnable <im_start>, <im_end>, and multi-view 3D index embeddings (zero-init for 2D compat)
         self.im_start = nn.Parameter(torch.zeros(1, 1, d_lm))
         self.im_end = nn.Parameter(torch.zeros(1, 1, d_lm))
+        self.view_embed = nn.Parameter(torch.zeros(16, d_lm))
+        self.temporal_embed = nn.Parameter(torch.zeros(64, d_lm))
         nn.init.normal_(self.im_start, std=0.02)
         nn.init.normal_(self.im_end, std=0.02)
 
-    def forward(self, h_concat: torch.Tensor, grid_h: int, grid_w: int) -> torch.Tensor:
+    def forward(self, h_concat: torch.Tensor, grid_h: int, grid_w: int, num_views: int = 1, is_video: bool = False) -> torch.Tensor:
         """Pool [B, Gh*Gw, 2*d_vis] -> [B, N_pooled + 2, d_lm] with <im_start>/<im_end>."""
         b, _, d2 = h_concat.shape
         p = self.pool_size
@@ -190,7 +192,18 @@ class VisionLanguageConnector(nn.Module):
         pooled = self.pool_norm(self.o_proj((attn @ v).squeeze(2)))  # [B, M, d_vis]
 
         u, v_gate = self.w12(pooled).chunk(2, dim=-1)
-        vis_tokens = self.out_norm(self.w3(u * F.silu(v_gate)))  # [B, M, d_lm]
+        vis_tokens = self.out_norm(self.w3(u * F.silu(v_gate)))  # [B*V, M, d_lm]
+        if num_views > 1 and b % num_views == 0:
+            bsz = b // num_views
+            table = self.temporal_embed if is_video else self.view_embed
+            if num_views <= table.size(0):
+                idx_emb = table[:num_views]
+            else:
+                idx_emb = F.interpolate(
+                    table.t().unsqueeze(0), size=num_views, mode="linear", align_corners=True
+                ).squeeze(0).t()
+            v_emb = idx_emb.view(1, num_views, 1, self.d_lm).to(vis_tokens.dtype)
+            vis_tokens = (vis_tokens.view(bsz, num_views, -1, self.d_lm) + v_emb).view(b, -1, self.d_lm)
 
         return torch.cat([
             self.im_start.expand(b, 1, -1),
@@ -315,3 +328,114 @@ class PixelImageFlowHead(nn.Module):
             t = torch.full((b,), i * dt, device=cond_lm.device, dtype=cond_lm.dtype)
             x = x + dt * self.forward_velocity(x, t, cond_lm)
         return ((x.float().clamp(-1.0, 1.0) + 1.0) * 127.5).round().clamp(0, 255).to(torch.uint8)
+
+
+class _AudioBlock(nn.Module):
+    """Bidirectional Transformer block for 16 kHz PCM16 audio patches."""
+
+    def __init__(self, hidden_size: int, num_heads: int, eps: float = 1e-5):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.n1 = RMSNorm(hidden_size, eps=eps)
+        self.qkv = nn.Linear(hidden_size, 3 * hidden_size, bias=False)
+        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.n2 = RMSNorm(hidden_size, eps=eps)
+        ffn = max(hidden_size * 2, int(hidden_size * 8 / 3))
+        self.w12 = nn.Linear(hidden_size, 2 * ffn, bias=False)
+        self.w3 = nn.Linear(ffn, hidden_size, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, n, d = x.shape
+        h1 = self.n1(x)
+        q, k, v = self.qkv(h1).chunk(3, dim=-1)
+        q = q.view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        x = x + self.o_proj(attn.transpose(1, 2).reshape(b, n, d))
+        u, vg = self.w12(self.n2(x)).chunk(2, dim=-1)
+        return x + self.w3(u * F.silu(vg))
+
+
+class AudioPatchEncoder(nn.Module):
+    """Pure-PyTorch 16 kHz mono PCM16 / float32 audio encoder for HyperPixel-Omni.
+
+    Packs raw waveform [B, N_samples] into fixed-duration patches (default 320 samples = 20 ms
+    at 16 kHz), runs bidirectional attention, projects to d_lm, and wraps with <aud_start>/<aud_end>.
+    """
+
+    def __init__(
+        self,
+        d_lm: int,
+        patch_samples: int = 320,
+        hidden_size: int = 256,
+        num_layers: int = 2,
+        num_heads: int = 4,
+        max_patches: int = 1024,
+        eps: float = 1e-5,
+    ):
+        super().__init__()
+        if hidden_size % num_heads != 0:
+            raise ValueError(f"audio hidden_size ({hidden_size}) must divide by num_heads ({num_heads})")
+        self.patch_samples = int(patch_samples)
+        self.hidden_size = int(hidden_size)
+        self.d_lm = int(d_lm)
+        self.max_patches = int(max_patches)
+
+        self.patch_proj = nn.Linear(self.patch_samples, self.hidden_size, bias=False)
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.max_patches, self.hidden_size))
+        nn.init.normal_(self.pos_embed, std=0.02)
+        self.blocks = nn.ModuleList([_AudioBlock(self.hidden_size, num_heads, eps=eps) for _ in range(num_layers)])
+        self.enc_norm = RMSNorm(self.hidden_size, eps=eps)
+
+        swiglu_dim = max(d_lm, int(d_lm * 2))
+        self.w12 = nn.Linear(self.hidden_size, 2 * swiglu_dim, bias=False)
+        self.w3 = nn.Linear(swiglu_dim, d_lm, bias=False)
+        self.out_norm = RMSNorm(d_lm, eps=eps)
+
+        self.aud_start = nn.Parameter(torch.zeros(1, 1, d_lm))
+        self.aud_end = nn.Parameter(torch.zeros(1, 1, d_lm))
+        nn.init.normal_(self.aud_start, std=0.02)
+        nn.init.normal_(self.aud_end, std=0.02)
+
+    def _normalize_waveform(self, waveform: torch.Tensor) -> torch.Tensor:
+        if waveform.ndim == 1:
+            waveform = waveform.unsqueeze(0)
+        elif waveform.ndim == 3:
+            waveform = waveform.mean(dim=1) if waveform.size(1) > 1 else waveform.squeeze(1)
+        if waveform.ndim != 2:
+            raise ValueError(f"Expected audio [B, N] or [B, C, N], got {tuple(waveform.shape)}")
+        if waveform.dtype in (torch.int16, torch.int32, torch.int64):
+            x = waveform.float() / 32768.0
+        elif waveform.dtype == torch.uint8:
+            x = (waveform.float() - 128.0) / 128.0
+        else:
+            x = waveform.float()
+            if x.numel() > 0 and x.abs().max() > 1.5:
+                x = x / 32768.0
+        return x.clamp(-1.0, 1.0)
+
+    def forward(self, waveform: torch.Tensor) -> torch.Tensor:
+        x = self._normalize_waveform(waveform).to(self.patch_proj.weight.dtype)
+        b, n_samp = x.shape
+        p = self.patch_samples
+        pad = (p - (n_samp % p)) % p
+        if pad:
+            x = F.pad(x, (0, pad))
+        n_patches = max(1, x.size(1) // p)
+        if n_patches > self.max_patches:
+            x = x[:, : self.max_patches * p]
+            n_patches = self.max_patches
+        patches = x.view(b, n_patches, p)
+        h = self.patch_proj(patches) + self.pos_embed[:, :n_patches, :].to(patches.dtype)
+        for blk in self.blocks:
+            h = blk(h)
+        h = self.enc_norm(h)
+        u, vg = self.w12(h).chunk(2, dim=-1)
+        aud_tokens = self.out_norm(self.w3(u * F.silu(vg)))
+        return torch.cat([
+            self.aud_start.expand(b, 1, -1),
+            aud_tokens,
+            self.aud_end.expand(b, 1, -1),
+        ], dim=1)

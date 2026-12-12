@@ -13,8 +13,12 @@ Implements:
 
 from __future__ import annotations
 
+import ast
 import json
+import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -211,6 +215,62 @@ class RLVRTask:
     expected_tool: Optional[str] = None  # None => irrelevance / no-tool task
     expected_args: Optional[dict[str, Any]] = None
     max_target_bytes: int = 384
+    task_type: str = "tool"  # "tool" | "code"
+    test_code: Optional[str] = None
+    timeout_s: float = 3.0
+
+
+_CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def extract_python_code(text: str) -> str:
+    """Extract Python code from markdown fences or raw assistant output."""
+    blocks = _CODE_FENCE_RE.findall(text)
+    if blocks:
+        return blocks[-1].strip()
+    cleaned = text.replace("<|im_end|>", "").strip()
+    return cleaned
+
+
+def verify_code_rollout(response: str, task: RLVRTask) -> float:
+    """Deterministic Python/procedural-3D execution verifier in [-0.5, 1.0]."""
+    code = extract_python_code(response)
+    if not code:
+        return -0.5
+    try:
+        ast.parse(code)
+    except SyntaxError:
+        return -0.5
+
+    reward = 0.20  # syntactically valid Python
+    if task.test_code:
+        script = f"{code}\n\n{task.test_code}\n"
+        env = {"PYTHONDONTWRITEBYTECODE": "1", "PATH": os.environ.get("PATH", "")}
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", script],
+                capture_output=True,
+                timeout=float(task.timeout_s),
+                env=env,
+            )
+            reward = 1.0 if proc.returncode == 0 else -0.10
+        except subprocess.TimeoutExpired:
+            reward = -0.35
+        except Exception:
+            reward = -0.25
+
+    resp_bytes = len(response.encode("utf-8", errors="ignore"))
+    if resp_bytes > task.max_target_bytes:
+        excess = (resp_bytes - task.max_target_bytes) / max(1, task.max_target_bytes)
+        reward -= min(0.2, 0.1 * excess)
+    return float(max(-0.5, min(1.0, reward)))
+
+
+def verify_rollout(response: str, task: RLVRTask) -> float:
+    """Dispatch deterministic RLVR verification for tool-calling or coding/3D-script tasks."""
+    if getattr(task, "task_type", "tool") == "code":
+        return verify_code_rollout(response, task)
+    return verify_tool_call_rollout(response, task)
 
 
 def verify_tool_call_rollout(response: str, task: RLVRTask) -> float:
@@ -291,6 +351,9 @@ def load_rlvr_tasks(manifest_path: str) -> list[RLVRTask]:
                 expected_tool=rec.get("expected_tool"),
                 expected_args=rec.get("expected_args"),
                 max_target_bytes=int(rec.get("max_target_bytes", 384)),
+                task_type=str(rec.get("task_type", "code" if rec.get("test_code") else "tool")),
+                test_code=rec.get("test_code"),
+                timeout_s=float(rec.get("timeout_s", 3.0)),
             ))
     if not tasks:
         raise ValueError(f"No valid RLVR tasks in {manifest_path!r}")
@@ -340,7 +403,7 @@ class DrGRPOTrainer:
                 if _IM_END.decode("utf-8") in resp_text:
                     resp_text = resp_text.split(_IM_END.decode("utf-8"), 1)[0]
                 rollout_px.append(gen_px)
-                rewards.append(verify_tool_call_rollout(resp_text, task))
+                rewards.append(verify_rollout(resp_text, task))
 
         advs = compute_dr_grpo_advantages(rewards)
         if advs is None:

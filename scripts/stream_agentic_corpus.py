@@ -245,6 +245,47 @@ def format_toolace(row: dict[str, Any]) -> str | None:
     return ("\n".join(parts) + "\n\n") if len(parts) >= 2 else None
 
 
+def format_kodcode(row: dict[str, Any]) -> str | None:
+    q = str(row.get("question") or row.get("instruction") or "").strip()
+    sol = str(row.get("solution") or row.get("output") or "").strip()
+    if not q or not sol:
+        return None
+    test = str(row.get("test") or "").strip()
+    ans = f"```python\n{sol}\n```" if "```" not in sol else sol
+    if test:
+        ans = f"{ans}\n\n```python\n# Unit tests\n{test}\n```"
+    return "\n".join([
+        chatml_turn("system", "You are an expert software engineer. Write clean, tested Python code."),
+        chatml_turn("user", q),
+        chatml_turn("assistant", ans),
+    ]) + "\n\n"
+
+
+def format_r2egym(row: dict[str, Any]) -> str | None:
+    msgs = row.get("messages") or row.get("conversations")
+    if isinstance(msgs, str):
+        try:
+            msgs = json.loads(msgs)
+        except Exception:
+            msgs = None
+    if not isinstance(msgs, list) or len(msgs) < 2:
+        return None
+    role_map = {"system": "system", "human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant", "tool": "tool"}
+    parts = []
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = role_map.get(str(m.get("role") or m.get("from") or "user").lower(), "user")
+        val = str(m.get("content") or m.get("value") or "").strip()
+        if not val:
+            continue
+        if role == "tool":
+            parts.append(chatml_turn("user", f"<tool_response>\n{val}\n</tool_response>"))
+        else:
+            parts.append(chatml_turn(role, val))
+    return ("\n".join(parts) + "\n\n") if len(parts) >= 2 else None
+
+
 FORMATTERS = {
     "hermes": format_hermes,
     "glaive": format_glaive,
@@ -253,6 +294,8 @@ FORMATTERS = {
     "xlam": format_xlam,
     "xlam_irrelevance": format_xlam_irrelevance,
     "toolace": format_toolace,
+    "kodcode": format_kodcode,
+    "r2egym": format_r2egym,
 }
 
 
@@ -263,7 +306,7 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         url_template="https://huggingface.co/api/datasets/Salesforce/xlam-function-calling-60k/parquet/default/train/{idx}.parquet",
         max_shards=2,
         out_filename="01_xlam_fc_60k.txt",
-        weight=0.25,
+        weight=0.20,
         formatter="xlam",
         cols=["query", "tools", "answers"],
     ),
@@ -273,7 +316,7 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         url_template="https://huggingface.co/api/datasets/MadeAgents/xlam-irrelevance-7.5k/parquet/default/train/{idx}.parquet",
         max_shards=1,
         out_filename="02_xlam_irrelevance.txt",
-        weight=0.10,
+        weight=0.08,
         formatter="xlam_irrelevance",
         cols=["query", "tools", "answers"],
     ),
@@ -283,7 +326,7 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         url_template="https://huggingface.co/api/datasets/Team-ACE/ToolACE/parquet/default/train/{idx}.parquet",
         max_shards=2,
         out_filename="03_toolace.txt",
-        weight=0.15,
+        weight=0.12,
         formatter="toolace",
         cols=["system", "conversations"],
     ),
@@ -293,7 +336,7 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         url_template="https://huggingface.co/api/datasets/NousResearch/hermes-function-calling-v1/parquet/func_calling/train/{idx}.parquet",
         max_shards=1,
         out_filename="04_hermes_fc_multi.txt",
-        weight=0.15,
+        weight=0.12,
         formatter="hermes",
         cols=["conversations"],
     ),
@@ -303,17 +346,37 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         url_template="https://huggingface.co/api/datasets/glaiveai/glaive-function-calling-v2/parquet/default/train/{idx}.parquet",
         max_shards=1,
         out_filename="05_glaive_fc_v2.txt",
-        weight=0.10,
+        weight=0.08,
         formatter="glaive",
         cols=["system", "chat"],
+    ),
+    dict(
+        id="kodcode_v1",
+        name="KodCode-V1 (Verifiable Coding + Unit Tests)",
+        url_template="https://huggingface.co/api/datasets/KodCode/KodCode-V1/parquet/default/train/{idx}.parquet",
+        max_shards=2,
+        out_filename="06_kodcode_v1.txt",
+        weight=0.15,
+        formatter="kodcode",
+        cols=["question", "solution", "test"],
+    ),
+    dict(
+        id="r2egym_swe",
+        name="R2E-Gym SWE Multi-Turn Repo Trajectories",
+        url_template="https://huggingface.co/api/datasets/R2E-Gym/R2EGym-SFT-Trajectories/parquet/default/train/{idx}.parquet",
+        max_shards=1,
+        out_filename="07_r2egym_swe.txt",
+        weight=0.10,
+        formatter="r2egym",
+        cols=["messages"],
     ),
     dict(
         id="opc_sft_code",
         name="OpenCoder SFT Stage-2 (Code + Tests)",
         url_template="https://huggingface.co/api/datasets/OpenCoder-LLM/opc-sft-stage2/parquet/educational_instruct/train/{idx}.parquet",
         max_shards=1,
-        out_filename="06_opc_sft_code.txt",
-        weight=0.15,
+        out_filename="08_opc_sft_code.txt",
+        weight=0.08,
         formatter="opc",
         cols=["instruction", "output", "testcase"],
     ),
@@ -322,8 +385,8 @@ AGENTIC_SPECS: list[dict[str, Any]] = [
         name="SmolTalk Multi-Turn Reasoning & Code",
         url_template="https://huggingface.co/api/datasets/HuggingFaceTB/smoltalk/parquet/all/train/{idx}.parquet",
         max_shards=4,
-        out_filename="07_smoltalk_agentic.txt",
-        weight=0.10,
+        out_filename="09_smoltalk_agentic.txt",
+        weight=0.07,
         formatter="smoltalk",
         cols=["messages"],
     ),

@@ -128,6 +128,35 @@ CUA_DATASETS: list[dict[str, Any]] = [
 ]
 
 
+def format_3d_multiview_qa(caption: str, view_desc: str = "") -> str:
+    """Format multi-view 3D object/scene understanding into ChatML."""
+    desc = f" ({view_desc.strip()})" if view_desc.strip() else ""
+    return "\n".join([
+        "<|im_start|>system\nYou are HyperPixel-MM, a 3D spatial reasoning assistant. Analyze all provided camera views to describe 3D geometry, orientation, and spatial structure.\n<|im_end|>",
+        f"<|im_start|>user\nInspect the multi-view 3D renders{desc} and describe the 3D object and its spatial geometry.\n<|im_end|>",
+        f"<|im_start|>assistant\n{caption.strip()}\n<|im_end|>\n",
+    ])
+
+
+def format_3d_procedural_code(prompt: str, code: str) -> str:
+    """Format text-to-procedural-3D (Blender/trimesh/OBJ Python) generation into ChatML."""
+    body = f"```python\n{code.strip()}\n```" if "```" not in code else code.strip()
+    return "\n".join([
+        "<|im_start|>system\nYou are HyperPixel-MM, a procedural 3D modeling assistant. Emit clean, executable Python 3D geometry code.\n<|im_end|>",
+        f"<|im_start|>user\n{prompt.strip()}\n<|im_end|>",
+        f"<|im_start|>assistant\n{body}\n<|im_end|>\n",
+    ])
+
+
+THREED_DATASETS: list[dict[str, Any]] = [
+    dict(
+        id="objaverse_multiview",
+        name="Objaverse Multi-Angle 3D Pairs (Cap3D)",
+        url="https://huggingface.co/api/datasets/akhaliq/qwen21-multiple-angles-train-v2/parquet/default/train/0.parquet",
+    ),
+]
+
+
 def format_cauldron_texts(texts: list[dict[str, Any]]) -> str | None:
     if not isinstance(texts, list) or not texts:
         return None
@@ -150,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--image-size", type=int, default=224)
     ap.add_argument("--include-cua", action="store_true", help="also stream MolmoWebMix2 web browsing + AgentNet desktop CUA pairs")
     ap.add_argument("--cua-frac", type=float, default=0.35, help="fraction of --max-samples allocated to CUA/web trajectories")
+    ap.add_argument("--include-3d", action="store_true", help="also stream multi-view 3D Objaverse/Cap3D spatial pairs")
+    ap.add_argument("--threed-frac", type=float, default=0.25, help="fraction of --max-samples allocated to 3D multi-view pairs")
     args = ap.parse_args(argv)
 
     img_dir = os.path.join(args.out_dir, "images")
@@ -238,6 +269,46 @@ def main(argv: list[str] | None = None) -> int:
                         count += 1
                         got += 1
                 print(f"  -> {spec['id']}: {got} pairs", flush=True)
+
+        if args.include_3d:
+            td_budget = max(1, int(args.max_samples * args.threed_frac))
+            for spec in THREED_DATASETS:
+                got = 0
+                print(f"[{spec['name']}] target {td_budget} multi-view pairs ...", flush=True)
+                try:
+                    pf = pq.ParquetFile(HTTPRangeFile(spec["url"]))
+                except Exception as exc:
+                    print(f"  [warn] {spec['id']} unavailable ({exc})", flush=True)
+                    continue
+                schema_cols = set(pf.schema_arrow.names)
+                read_cols = [c for c in ("input_png", "target_png", "caption") if c in schema_cols]
+                if len(read_cols) < 3:
+                    continue
+                for rg_idx in range(pf.num_row_groups):
+                    if got >= td_budget:
+                        break
+                    tbl = pf.read_row_group(rg_idx, columns=read_cols)
+                    col_data = {c: tbl[c].to_pylist() for c in read_cols}
+                    for i_r in range(len(col_data["caption"])):
+                        if got >= td_budget:
+                            break
+                        in_raw, tgt_raw, cap = col_data["input_png"][i_r], col_data["target_png"][i_r], str(col_data["caption"][i_r] or "").strip()
+                        in_b = in_raw.get("bytes") if isinstance(in_raw, dict) else (in_raw if isinstance(in_raw, (bytes, bytearray)) else None)
+                        tg_b = tgt_raw.get("bytes") if isinstance(tgt_raw, dict) else (tgt_raw if isinstance(tgt_raw, (bytes, bytearray)) else None)
+                        if not in_b or not tg_b or not cap:
+                            continue
+                        try:
+                            p1 = os.path.join(img_dir, f"{spec['id']}_{count:06d}_v0.jpg")
+                            p2 = os.path.join(img_dir, f"{spec['id']}_{count:06d}_v1.jpg")
+                            for raw_b, out_p in ((in_b, p1), (tg_b, p2)):
+                                with Image.open(io.BytesIO(raw_b)) as im:
+                                    im.convert("RGB").resize((args.image_size, args.image_size), Image.BICUBIC).save(out_p, format="JPEG", quality=92)
+                        except Exception:
+                            continue
+                        mf.write(json.dumps({"images": [p1, p2], "text": format_3d_multiview_qa(cap, "front + rotated camera angle")}) + "\n")
+                        count += 1
+                        got += 1
+                print(f"  -> {spec['id']}: {got} multi-view pairs", flush=True)
 
     print(f"[DONE] Multimodal corpus: {count} pairs -> {manifest_path}", flush=True)
     return 0

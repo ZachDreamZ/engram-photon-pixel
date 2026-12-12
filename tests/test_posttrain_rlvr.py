@@ -16,10 +16,12 @@ from pixel import (
     compute_chatml_assistant_mask,
     compute_dr_grpo_advantages,
     encode_text,
+    verify_code_rollout,
+    verify_rollout,
     verify_tool_call_rollout,
 )
-from scripts.stream_agentic_corpus import format_toolace, format_xlam, format_xlam_irrelevance
-from scripts.stream_multimodal_corpus import format_cua_step
+from scripts.stream_agentic_corpus import format_kodcode, format_r2egym, format_toolace, format_xlam, format_xlam_irrelevance
+from scripts.stream_multimodal_corpus import format_3d_multiview_qa, format_3d_procedural_code, format_cua_step
 
 
 def _tiny_cfg():
@@ -162,3 +164,77 @@ def test_new_agentic_and_cua_formatters():
 
     cua_txt = format_cua_step("Click Submit", "Button is at (500, 300).", "computer_use", {"action": "click", "x": 500, "y": 300}, ["step 1"])
     assert "<tool_call>" in cua_txt and '"x": 500' in cua_txt
+
+
+def test_code_rlvr_execution_verifier_and_dr_grpo():
+    t_code = RLVRTask(
+        prompt="<|im_start|>user\nWrite add(a, b)\n<|im_end|>\n<|im_start|>assistant\n",
+        task_type="code",
+        test_code="assert add(2, 3) == 5\nassert add(-1, 1) == 0",
+        timeout_s=2.0,
+    )
+    good = "```python\ndef add(a, b):\n    return a + b\n```"
+    bad_logic = "```python\ndef add(a, b):\n    return a - b\n```"
+    bad_syntax = "```python\ndef add(a, b):\n    return (\n```"
+    infinite_loop = "```python\nwhile True: pass\n```"
+
+    assert verify_rollout(good, t_code) == 1.0
+    assert verify_code_rollout(bad_logic, t_code) == -0.10
+    assert verify_code_rollout(bad_syntax, t_code) == -0.5
+    assert verify_code_rollout(infinite_loop, RLVRTask(prompt="p", task_type="code", test_code="assert True", timeout_s=0.2)) == -0.35
+
+    m = PixelForCausalLM(_tiny_cfg())
+    opt = HybridMuonAdamW(m, muon_lr=1e-3, adam_lr=1e-3)
+    trainer = DrGRPOTrainer(m, opt, group_size=2, max_new_pixels=4)
+    stats = trainer.step(t_code)
+    assert "mean_reward" in stats and "loss" in stats
+
+
+def test_multiview_3d_vision_and_corpus(tmp_path):
+    from PIL import Image
+    import train
+
+    cfg = _tiny_cfg()
+    cfg.vision_enabled = True
+    cfg.vision_hidden_size = 24
+    cfg.vision_num_layers = 1
+    cfg.vision_num_heads = 4
+    cfg.vision_intermediate_size = 48
+    cfg.vision_patch_size = 14
+    cfg.vision_pool_size = 2
+    cfg.vision_image_size = 28
+
+    m = PixelForCausalLM(cfg).eval()
+    mv_imgs = torch.rand(2, 3, 3, 28, 28) * 255.0
+    vis_tokens = m.encode_images(mv_imgs)
+    assert vis_tokens.ndim == 3 and vis_tokens.size(0) == 2 and vis_tokens.size(2) == cfg.hidden_size
+
+    p0 = tmp_path / "v0.jpg"
+    p1 = tmp_path / "v1.jpg"
+    Image.new("RGB", (28, 28), (200, 50, 50)).save(p0)
+    Image.new("RGB", (28, 28), (50, 50, 200)).save(p1)
+    man = tmp_path / "mm3d.jsonl"
+    rows = [
+        {"images": [str(p0), str(p1)], "text": format_3d_multiview_qa("A red-blue cube.", "front + side")},
+        {"image": str(p0), "text": format_3d_procedural_code("Make a cube OBJ", "print('v 0 0 0')")},
+    ]
+    man.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    corpus = train.MultimodalCorpus(str(man), ctx_bytes=108, image_size=28, val_frac=0.5, seed=7)
+    pix_b, img_b = corpus.sample(2)
+    assert pix_b.shape == (2, 36, 3)
+    assert img_b.ndim == 5 and img_b.shape[0] == 2 and img_b.shape[2:] == (3, 28, 28)
+
+
+def test_coding_and_3d_formatters():
+    kc = format_kodcode({"question": "Return x*2", "solution": "def f(x): return x*2", "test": "assert f(3) == 6"})
+    assert kc and "def f(x)" in kc and "assert f(3) == 6" in kc
+
+    r2e = format_r2egym({"messages": [{"role": "user", "content": "Fix bug"}, {"role": "tool", "content": "1 failed"}, {"role": "assistant", "content": "Patched"}]})
+    assert r2e and "<tool_response>" in r2e
+
+    mv = format_3d_multiview_qa("A wooden chair.", "elevation 30")
+    assert "wooden chair" in mv and "<|im_start|>assistant" in mv
+
+    p3d = format_3d_procedural_code("Create a sphere", "import math")
+    assert "```python" in p3d
