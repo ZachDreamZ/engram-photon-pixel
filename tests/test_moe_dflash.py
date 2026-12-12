@@ -153,3 +153,65 @@ def test_dflash_joint_training_generation_and_tsuki_moe_targeting():
 
     targets = _iter_target_linears(m, TsukiConfig(target_preset="coarse_only"))
     assert any("moe.shared_w3" in name for name, _ in targets)
+
+
+def test_latent_moe_sparse_paths_exact_and_fp16_safe():
+    """Verify all 3 sparse LatentMoEFFN paths match exact top-k math, compile fullgraph, and avoid unselected FP16 NaN."""
+    import torch.nn.functional as F
+    from pixel.modeling_pixel import LatentMoEFFN
+
+    torch.manual_seed(42)
+    moe = LatentMoEFFN(dim=32, num_experts=8, top_k=2, latent_dim=24, expert_ffn=48, shared_ffn=48)
+
+    def ref_forward(mod: LatentMoEFFN, x: torch.Tensor) -> torch.Tensor:
+        b, t, _ = x.shape
+        su, sv = mod.shared_w12(x).chunk(2, dim=-1)
+        shared_out = mod.shared_w3(su * F.silu(sv))
+        probs = torch.softmax(mod.router(x).float(), dim=-1)
+        top_w, top_idx = probs.topk(mod.top_k, dim=-1)
+        top_w = (top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype)
+        z = mod.latent_in(x).reshape(b * t, -1)
+        flat_idx = top_idx.reshape(b * t, mod.top_k)
+        flat_w = top_w.reshape(b * t, mod.top_k)
+        routed = torch.zeros_like(z)
+        for e_id in range(mod.num_experts):
+            mask = flat_idx == e_id
+            if not mask.any():
+                continue
+            tok_pos, slot_pos = mask.nonzero(as_tuple=True)
+            ze = z.index_select(0, tok_pos)
+            u, v = mod.experts_w12[e_id](ze).chunk(2, dim=-1)
+            ye = mod.experts_w3[e_id](u * F.silu(v)) * flat_w[tok_pos, slot_pos].unsqueeze(-1)
+            routed.index_add_(0, tok_pos, ye.to(routed.dtype))
+        return shared_out + mod.latent_out(routed.view(b, t, -1))
+
+    # Path 1: single-token eager decode (n_tok=1, eval)
+    moe.eval()
+    x1 = torch.randn(1, 1, 32)
+    assert torch.allclose(moe(x1), ref_forward(moe, x1), atol=1e-5)
+
+    # Path 2: small batch gather bmm (n_tok=8)
+    moe.train()
+    x8 = torch.randn(2, 4, 32)
+    assert torch.allclose(moe(x8), ref_forward(moe, x8), atol=1e-5)
+
+    # Path 3: training & eval capacity-padded bmm (n_tok=64) + fullgraph torch.compile
+    x64 = torch.randn(4, 16, 32)
+    moe.eval()
+    assert torch.allclose(moe(x64), ref_forward(moe, x64), atol=1e-5)
+    moe.train()
+    compiled = torch.compile(moe, fullgraph=True)
+    y_c = compiled(x64)
+    assert torch.isfinite(y_c).all()
+
+    # FP16 inf * 0 = NaN immunity: poison an unselected expert with huge weights
+    moe_fp16 = LatentMoEFFN(dim=16, num_experts=8, top_k=2, latent_dim=16, expert_ffn=32, shared_ffn=32).half().eval()
+    with torch.no_grad():
+        moe_fp16.router.weight.zero_()
+        moe_fp16.router.weight[0, 0] = 10.0
+        moe_fp16.router.weight[1, 0] = 9.0
+        moe_fp16.experts_w12[7].weight.fill_(1000.0)
+        moe_fp16.experts_w3[7].weight.fill_(1000.0)
+    x_pos = torch.ones(2, 16, 16, dtype=torch.float16)
+    y_fp16 = moe_fp16(x_pos)
+    assert torch.isfinite(y_fp16).all(), "Unselected expert overflowed and poisoned fp16 output!"

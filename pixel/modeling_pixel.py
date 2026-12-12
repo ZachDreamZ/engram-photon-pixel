@@ -510,27 +510,63 @@ class LatentMoEFFN(nn.Module):
 
         n_tok = b * t
         z = self.latent_in(x).reshape(n_tok, -1)
-        flat_idx = top_idx.reshape(n_tok, self.top_k)
-        flat_w = top_w.reshape(n_tok, self.top_k).to(z.dtype)
-        route_w = torch.zeros(n_tok, self.num_experts, device=z.device, dtype=z.dtype)
-        route_w.scatter_add_(1, flat_idx, flat_w)
+        d_lat = z.size(-1)
+        m = n_tok * self.top_k
+        flat_idx = top_idx.reshape(m)
+        flat_w = top_w.reshape(m).to(z.dtype)
+        is_compiling = getattr(torch.compiler, "is_compiling", lambda: False)()
+
+        # Path 1: single-token eager decode (reads only top_k experts; 75% less VRAM bandwidth on RX 590)
+        if n_tok == 1 and not self.training and not is_compiling:
+            routed = torch.zeros_like(z)
+            for k in range(self.top_k):
+                e_id = int(flat_idx[k].item())
+                u, v = self.experts_w12[e_id](z).chunk(2, dim=-1)
+                ye = self.experts_w3[e_id](u * F.silu(v))
+                routed = routed + ye.to(routed.dtype) * flat_w[k]
+            return shared_out + self.latent_out(routed.view(b, t, -1))
 
         w12 = torch.stack([e.weight for e in self.experts_w12], dim=0).to(z.dtype)  # [E, 2*F, D]
         w3 = torch.stack([e.weight for e in self.experts_w3], dim=0).to(z.dtype)    # [E, D, F]
 
-        def _run_chunk(zc: torch.Tensor, rwc: torch.Tensor) -> torch.Tensor:
-            ze = zc.unsqueeze(0).expand(self.num_experts, -1, -1)  # [E, Nc, D]
-            u, v = torch.bmm(ze, w12.transpose(1, 2)).chunk(2, dim=-1)
-            ye = torch.bmm(u * F.silu(v), w3.transpose(1, 2))      # [E, Nc, D]
-            return (ye.permute(1, 0, 2) * rwc.unsqueeze(-1)).sum(dim=1)
+        # Path 2: small batches / compiled decode (exact top_k-only gather bmm, zero graph breaks)
+        if n_tok <= 16:
+            z_rep = z.repeat_interleave(self.top_k, dim=0).unsqueeze(1)             # [M, 1, D]
+            w12_sel = w12.index_select(0, flat_idx)                                 # [M, 2*F, D]
+            w3_sel = w3.index_select(0, flat_idx)                                   # [M, D, F]
+            u, v = torch.bmm(z_rep, w12_sel.transpose(1, 2)).chunk(2, dim=-1)
+            ye = torch.bmm(u * F.silu(v), w3_sel.transpose(1, 2)).squeeze(1)        # [M, D]
+            routed = (ye.view(n_tok, self.top_k, d_lat) * flat_w.view(n_tok, self.top_k, 1)).sum(dim=1)
+            return shared_out + self.latent_out(routed.view(b, t, -1))
 
-        if n_tok <= 2048:
-            routed = _run_chunk(z, route_w)
+        # Path 3: training & prefill (true sparse top_k capacity-padded bmm, zero graph breaks,
+        # ~2.66x fewer FLOPs & activation VRAM than dense E*n_tok, zero unselected-expert FP16 NaN risk)
+        tok_ids = torch.arange(n_tok, device=z.device).repeat_interleave(self.top_k)
+        oh = F.one_hot(flat_idx, self.num_experts).to(torch.int32)                  # [M, E]
+        slot = (oh.cumsum(dim=0) - 1).gather(1, flat_idx.unsqueeze(1)).squeeze(1)   # [M]
+
+        if not self.training and not is_compiling:
+            cap = int(slot.max().item()) + 1
         else:
-            routed = torch.cat(
-                [_run_chunk(z[i : i + 2048], route_w[i : i + 2048]) for i in range(0, n_tok, 2048)],
-                dim=0,
-            )
+            cap_factor = 1.5 if self.training else 2.0
+            cap = min(n_tok, max(16, ((int(math.ceil((m / self.num_experts) * cap_factor)) + 15) // 16) * 16))
+
+        in_cap = slot < cap
+        in_cap_f = in_cap.to(z.dtype).unsqueeze(-1)
+        slot_safe = slot.clamp(max=cap - 1)
+        flat_pos = flat_idx * cap + slot_safe
+
+        z_in = z.index_select(0, tok_ids) * in_cap_f
+        buf = torch.zeros(self.num_experts * cap, d_lat, device=z.device, dtype=z.dtype)
+        buf.index_add_(0, flat_pos, z_in)
+        buf = buf.view(self.num_experts, cap, d_lat)
+
+        u, v = torch.bmm(buf, w12.transpose(1, 2)).chunk(2, dim=-1)
+        ye = torch.bmm(u * F.silu(v), w3.transpose(1, 2)).view(self.num_experts * cap, d_lat)
+
+        y_sel = ye.index_select(0, flat_pos) * (flat_w.unsqueeze(-1) * in_cap_f)
+        routed = torch.zeros_like(z)
+        routed.index_add_(0, tok_ids, y_sel)
         return shared_out + self.latent_out(routed.view(b, t, -1))
 
 
@@ -1538,7 +1574,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         if z_loss > 0.0:
             flat_h = think_fused.reshape(-1, think_fused.size(-1))
             n = flat_h.size(0)
-            step = chunk_bytes = chunked_loss_bytes if chunked_loss_bytes > 0 else n
+            step = chunked_loss_bytes if chunked_loss_bytes > 0 else n
             w_f = self.byte_embed.weight.float()
             b_f = self.out_bias.float()
             z_acc = flat_h.new_zeros((), dtype=torch.float32)

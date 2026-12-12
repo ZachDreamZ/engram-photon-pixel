@@ -9,7 +9,7 @@ checkpoint auto-resume across Kaggle's 12-hour session boundary.
 Usage:
     python scripts/run_kaggle_scaled_pretrain.py \
         --preset 300m_v4_moe_254k \
-        --data-path /kaggle/working/data/sota_1gb.bin \
+        --data-path /kaggle/working/data/sota_1gb \
         --target-mb 1024 --steps 20000 \
         --out-dir /kaggle/working/runs/300m_v4_moe_254k_pretrain
 """
@@ -78,6 +78,8 @@ def build_commands(args: argparse.Namespace) -> tuple[Optional[list[str]], list[
         "--cautious-wd",
         "--compile",
     ]
+    if not data_path.is_file():
+        train_cmd.extend(["--ext", ".txt"])
     if not args.grad_checkpoint:
         train_cmd.append("--no-grad-checkpoint")
     if resume_ckpt is not None:
