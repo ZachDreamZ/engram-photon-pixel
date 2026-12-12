@@ -471,6 +471,59 @@ class TestTimeEngramMemory:
         return out
 
 
+class LatentMoEFFN(nn.Module):
+    """Nemotron-3 / DeepSeek-V3 style Shared + Routed LatentMoE FFN."""
+
+    def __init__(self, dim: int, num_experts: int = 8, top_k: int = 2, latent_dim: int = 0, expert_ffn: int = 0, shared_ffn: int = 0):
+        super().__init__()
+        self.num_experts = int(num_experts)
+        self.top_k = min(int(top_k), self.num_experts)
+        d_lat = int(latent_dim) if latent_dim > 0 else dim
+        e_ffn = int(expert_ffn) if expert_ffn > 0 else dim
+        s_ffn = int(shared_ffn) if shared_ffn > 0 else dim
+
+        self.shared_w12 = nn.Linear(dim, 2 * s_ffn, bias=False)
+        self.shared_w3 = nn.Linear(s_ffn, dim, bias=False)
+
+        self.router = nn.Linear(dim, self.num_experts, bias=False)
+        self.latent_in = nn.Linear(dim, d_lat, bias=False) if d_lat != dim else nn.Identity()
+        self.latent_out = nn.Linear(d_lat, dim, bias=False) if d_lat != dim else nn.Identity()
+        self.experts_w12 = nn.ModuleList([nn.Linear(d_lat, 2 * e_ffn, bias=False) for _ in range(self.num_experts)])
+        self.experts_w3 = nn.ModuleList([nn.Linear(e_ffn, d_lat, bias=False) for _ in range(self.num_experts)])
+        self._last_moe_loss = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, d = x.shape
+        su, sv = self.shared_w12(x).chunk(2, dim=-1)
+        shared_out = self.shared_w3(su * F.silu(sv))
+
+        probs = torch.softmax(self.router(x).float(), dim=-1)
+        top_w, top_idx = probs.topk(self.top_k, dim=-1)
+        top_w = (top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype)
+
+        if self.training:
+            mean_p = probs.mean(dim=(0, 1))
+            load = F.one_hot(top_idx, self.num_experts).float().mean(dim=(0, 1, 2))
+            self._last_moe_loss = self.num_experts * (mean_p * load).sum()
+        else:
+            self._last_moe_loss = None
+
+        z = self.latent_in(x).reshape(b * t, -1)
+        flat_idx = top_idx.reshape(b * t, self.top_k)
+        flat_w = top_w.reshape(b * t, self.top_k)
+        routed = torch.zeros_like(z)
+        for e_id in range(self.num_experts):
+            mask = (flat_idx == e_id)
+            if not mask.any():
+                continue
+            tok_pos, slot_pos = mask.nonzero(as_tuple=True)
+            ze = z.index_select(0, tok_pos)
+            u, v = self.experts_w12[e_id](ze).chunk(2, dim=-1)
+            ye = self.experts_w3[e_id](u * F.silu(v)) * flat_w[tok_pos, slot_pos].unsqueeze(-1)
+            routed.index_add_(0, tok_pos, ye.to(routed.dtype))
+        return shared_out + self.latent_out(routed.view(b, t, -1))
+
+
 class HyperPixelBlock(nn.Module):
     """Causal Transformer block with RMSNorm/nGPT, RoPE, GQA/MQA, SWA, DMS KV eviction, Fused SDPA, SwiGLU, and KV Sharing."""
 
@@ -498,8 +551,22 @@ class HyperPixelBlock(nn.Module):
         self.drop = nn.Dropout(config.hidden_dropout)
 
         self.n2 = RMSNorm(h, eps=config.layer_norm_eps)
-        self.w12 = nn.Linear(h, 2 * config.intermediate_size, bias=False)
-        self.w3 = nn.Linear(config.intermediate_size, h, bias=False)
+        moe_n = int(getattr(config, "moe_num_experts", 0))
+        if moe_n > 1:
+            self.moe = LatentMoEFFN(
+                h,
+                num_experts=moe_n,
+                top_k=int(getattr(config, "moe_top_k", 2)),
+                latent_dim=int(getattr(config, "moe_latent_dim", 0)),
+                expert_ffn=int(getattr(config, "moe_expert_ffn", 0)),
+                shared_ffn=int(getattr(config, "moe_shared_ffn", 0)),
+            )
+            self.w12 = None
+            self.w3 = None
+        else:
+            self.moe = None
+            self.w12 = nn.Linear(h, 2 * config.intermediate_size, bias=False)
+            self.w3 = nn.Linear(config.intermediate_size, h, bias=False)
 
         if self.ngpt:
             self.alpha_a = nn.Parameter(torch.full((h,), 0.05))
@@ -638,13 +705,21 @@ class HyperPixelBlock(nn.Module):
         if self.ngpt:
             x_n = _fp32_normalize(x)
             x = _fp32_normalize(x_n + self.alpha_a.abs() * (_fp32_normalize(a) - x_n))
-            u, v_ff = self.w12(self.n2(x)).chunk(2, dim=-1)
-            m = self.drop(self.w3(u * F.silu(v_ff)))
+            h_ff = self.n2(x)
+            if self.moe is not None:
+                m = self.drop(self.moe(h_ff))
+            else:
+                u, v_ff = self.w12(h_ff).chunk(2, dim=-1)
+                m = self.drop(self.w3(u * F.silu(v_ff)))
             out = _fp32_normalize(x + self.alpha_m.abs() * (_fp32_normalize(m) - x))
         else:
             x = x + a
-            u, v_ff = self.w12(self.n2(x)).chunk(2, dim=-1)
-            out = x + self.drop(self.w3(u * F.silu(v_ff)))
+            h_ff = self.n2(x)
+            if self.moe is not None:
+                out = x + self.drop(self.moe(h_ff))
+            else:
+                u, v_ff = self.w12(h_ff).chunk(2, dim=-1)
+                out = x + self.drop(self.w3(u * F.silu(v_ff)))
         return out, out_kv
 
 
@@ -839,6 +914,48 @@ class PixelForCausalLM(PixelPreTrainedModel):
             if self.mtp_horizon > 0:
                 self.mtp_projs = nn.ModuleList([nn.Linear(self.d_local, self.d_local, bias=False) for _ in range(self.mtp_horizon)])
                 self.mtp_norms = nn.ModuleList([RMSNorm(self.d_local, eps=config.layer_norm_eps) for _ in range(self.mtp_horizon)])
+            self.vision_enabled = bool(getattr(config, "vision_enabled", False))
+            if self.vision_enabled:
+                from .vision import VisionPatchEncoder, VisionLanguageConnector
+                v_h = int(getattr(config, "vision_hidden_size", 384))
+                self.vision_encoder = VisionPatchEncoder(
+                    hidden_size=v_h,
+                    num_layers=int(getattr(config, "vision_num_layers", 6)),
+                    num_heads=int(getattr(config, "vision_num_heads", 6)),
+                    intermediate_size=int(getattr(config, "vision_intermediate_size", 1024)),
+                    patch_size=int(getattr(config, "vision_patch_size", 14)),
+                    eps=config.layer_norm_eps,
+                )
+                self.vision_connector = VisionLanguageConnector(
+                    d_vis=v_h,
+                    d_lm=h,
+                    pool_size=int(getattr(config, "vision_pool_size", 2)),
+                    eps=config.layer_norm_eps,
+                )
+            self.dflash_enabled = bool(getattr(config, "dflash_enabled", False))
+            if self.dflash_enabled:
+                from .dflash import DFlash2Drafter
+                self.dflash = DFlash2Drafter(
+                    target_dim=h,
+                    draft_dim=int(getattr(config, "dflash_dim", 256)),
+                    num_layers=int(getattr(config, "dflash_layers", 2)),
+                    num_heads=4,
+                    num_fused_layers=min(5, len(getattr(self, "coarse_blocks", ())) or 1),
+                    block_size=int(getattr(config, "dflash_block_size", 8)),
+                    eps=config.layer_norm_eps,
+                )
+            self.image_gen_enabled = bool(getattr(config, "image_gen_enabled", False))
+            if self.image_gen_enabled:
+                from .vision import PixelImageFlowHead
+                self.image_flow_head = PixelImageFlowHead(
+                    d_lm=h,
+                    image_size=int(getattr(config, "image_gen_size", 64)),
+                    patch_size=int(getattr(config, "image_gen_patch_size", 8)),
+                    dim=int(getattr(config, "image_gen_dim", 256)),
+                    num_layers=int(getattr(config, "image_gen_layers", 4)),
+                    num_heads=int(getattr(config, "image_gen_heads", 4)),
+                    eps=config.layer_norm_eps,
+                )
 
         self.post_init()
         if self.architecture != "legacy" and getattr(self, "coarse_chunk", 1) >= 2:
@@ -1007,9 +1124,15 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 loop_past = None if past_kvs is None else past_kvs[loop_i]
                 commit = True
 
-            state, l_kvs = self._run_coarse_once(
+            prev_state = state
+            pred_state, l_kvs = self._run_coarse_once(
                 state, past_kvs=loop_past, kv_quant=kv_quant, commit_kv=commit, pos_offset=pos_offset
             )
+            if getattr(self, "loop_rectified", False) and k_loops > 1:
+                gamma = 1.0 / max(1, k_loops - loop_i)
+                state = (1.0 - gamma) * prev_state + gamma * pred_state
+            else:
+                state = pred_state
             if last_loop_kv:
                 if commit:
                     final_kvs = l_kvs
@@ -1040,8 +1163,78 @@ class PixelForCausalLM(PixelPreTrainedModel):
         out_kvs = final_kvs if last_loop_kv else per_loop_kvs
         return self.coarse_norm(state), out_kvs
 
-    def _forward_hyperpixel(self, pixel_values, return_hidden_for_loss=False, num_loops=None):
+    def encode_prompt_condition(self, pixel_values, num_loops=None):
+        """Encode prompt [B, T, 3] into final coarse conditioning vector [B, H_lm] for image flow head."""
         b, t, _ = pixel_values.shape
+        flat_bytes = pixel_values.round().clamp(0, 255).long().reshape(b, 3 * t)
+        ng = self.ngram_embed(flat_bytes) if self.use_hash_ngrams else None
+        l = self.byte_embed(flat_bytes) + ng if ng is not None else self.byte_embed(flat_bytes)
+        for blk in self.local_blocks:
+            l = blk(l)
+        l = self.local_norm(l)
+        m_full = t // self.macro_patch
+        if m_full == 0:
+            return self.start_coarse.expand(b, -1).squeeze(1)
+        x = self._encode_macro(l[:, : m_full * self.bytes_per_macro].reshape(b, m_full, self.bytes_per_macro, self.d_local))
+        if self.coarse_chunk >= 2:
+            for blk in self.fine_blocks:
+                x = blk(x)
+            f = self.fine_norm(x)
+            m2 = m_full // self.coarse_chunk
+            if m2 == 0:
+                return f[:, -1, :]
+            c2_in = self._encode_chunk(f[:, : m2 * self.coarse_chunk].reshape(b, m2, self.coarse_chunk, self.config.hidden_size))
+            if self.level3_chunk >= 2:
+                m2_mid = self.mid_norm(self.mid_block(c2_in))
+                m3 = m2 // self.level3_chunk
+                if m3 == 0:
+                    return m2_mid[:, -1, :]
+                c3_in = self._encode_l3(m2_mid[:, : m3 * self.level3_chunk].reshape(b, m3, self.level3_chunk, self.config.hidden_size))
+                c_out, _ = self._run_coarse(c3_in, num_loops=num_loops)
+            else:
+                c_out, _ = self._run_coarse(c2_in, num_loops=num_loops)
+            return c_out[:, -1, :]
+        for blk in self.blocks:
+            x = blk(x) if isinstance(blk, MacroConvBlock) else blk(x)[0]
+        return self.norm(x)[:, -1, :]
+
+    def compute_image_flow_loss(self, pixel_values, target_images, num_loops=None):
+        if not getattr(self, "image_gen_enabled", False):
+            raise ValueError("image_gen_enabled is False")
+        cond = self.encode_prompt_condition(pixel_values, num_loops=num_loops)
+        return self.image_flow_head.compute_loss(target_images, cond)
+
+    @torch.no_grad()
+    def generate_image(self, prompt, steps: int = 12, num_loops=None):
+        if not getattr(self, "image_gen_enabled", False):
+            raise ValueError("image_gen_enabled is False")
+        self.eval()
+        dev = next(self.parameters()).device
+        if isinstance(prompt, str):
+            from .encoding import encode_text
+            pix = encode_text(prompt).float().unsqueeze(0).to(dev)
+        else:
+            pix = (prompt.unsqueeze(0) if prompt.ndim == 2 else prompt).to(dev)
+        cond = self.encode_prompt_condition(pix, num_loops=num_loops)
+        return self.image_flow_head.sample(cond, steps=steps)
+
+    def encode_images(self, images):
+        """Encode [B, 3, H, W] or [B, N_img, 3, H, W] images into [B, N_vis, H_lm] prefix tokens."""
+        if not getattr(self, "vision_enabled", False):
+            raise ValueError("images passed to PixelForCausalLM, but config.vision_enabled is False")
+        if images.ndim == 4:
+            h_cat, gh, gw = self.vision_encoder(images)
+            return self.vision_connector(h_cat, gh, gw)
+        if images.ndim == 5:
+            b, n_img, c, h_img, w_img = images.shape
+            h_cat, gh, gw = self.vision_encoder(images.reshape(b * n_img, c, h_img, w_img))
+            vis = self.vision_connector(h_cat, gh, gw)
+            return vis.reshape(b, n_img * vis.size(1), vis.size(2))
+        raise ValueError(f"Expected images [B,3,H,W] or [B,N,3,H,W], got {tuple(images.shape)}")
+
+    def _forward_hyperpixel(self, pixel_values, return_hidden_for_loss=False, num_loops=None, images=None):
+        b, t, _ = pixel_values.shape
+        vis_prefix = self.encode_images(images) if (images is not None and getattr(self, "vision_enabled", False)) else None
         mp = self.macro_patch
         d = self.d_local
         h = self.config.hidden_size
@@ -1078,7 +1271,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
                         m3 = m2 // c3
                         if m3 > 0:
                             c3_in = self._encode_l3(m2_mid[:, : m3 * c3].reshape(b, m3, c3, h))
-                            c3_out, _ = self._run_coarse(c3_in, num_loops=num_loops)
+                            if vis_prefix is not None:
+                                c3_mm = torch.cat([vis_prefix, c3_in], dim=1)
+                                c3_out_mm, _ = self._run_coarse(c3_mm, num_loops=num_loops)
+                                c3_out = c3_out_mm[:, vis_prefix.size(1):, :]
+                            else:
+                                c3_out, _ = self._run_coarse(c3_in, num_loops=num_loops)
                             c3_prev = torch.cat([self.start_l3.expand(b, 1, -1), c3_out], dim=1)
                         else:
                             c3_prev = self.start_l3.expand(b, 1, -1)
@@ -1086,7 +1284,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
                         td3 = self.l3_up(c3_prev).view(b, c3_prev.size(1) * c3, h)
                         c2_out = self.l2_fuse_norm(m2_mid + td3[:, :m2] * self.l3_gate)
                     else:
-                        c2_out, _ = self._run_coarse(c2_in, num_loops=num_loops)
+                        if vis_prefix is not None:
+                            c2_mm = torch.cat([vis_prefix, c2_in], dim=1)
+                            c2_out_mm, _ = self._run_coarse(c2_mm, num_loops=num_loops)
+                            c2_out = c2_out_mm[:, vis_prefix.size(1):, :]
+                        else:
+                            c2_out, _ = self._run_coarse(c2_in, num_loops=num_loops)
                     c_prev = torch.cat([self.start_coarse.expand(b, 1, -1), c2_out], dim=1)
                 else:
                     c_prev = self.start_coarse.expand(b, 1, -1)
@@ -1094,11 +1297,16 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 top_down = self.chunk_up(c_prev).view(b, c_prev.size(1) * c2, h)
                 g = self.norm(f + top_down[:, 1 : m_full + 1] * self.top_down_gate)
             else:
+                n_vis_nc = vis_prefix.size(1) if vis_prefix is not None else 0
+                if vis_prefix is not None:
+                    x = torch.cat([vis_prefix, x], dim=1)
                 for blk in self.blocks:
                     if self.gradient_checkpointing and self.training:
                         x = checkpoint(blk, x, use_reentrant=False) if isinstance(blk, MacroConvBlock) else checkpoint(blk, x, use_reentrant=False)[0]
                     else:
                         x = blk(x) if isinstance(blk, MacroConvBlock) else blk(x)[0]
+                if n_vis_nc > 0:
+                    x = x[:, n_vis_nc:, :]
                 g = self.norm(x)
             u_macro = self.macro_out(g).view(b, m_full * mp, 3, d)
         else:
@@ -1196,6 +1404,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         ig_clip: float = 2.0,
         mtp_weight: float = 0.2,
         dms_weight: float = 0.01,
+        images=None,
     ):
         """NVIDIA RLP (ICLR 2026) directional pretraining loss for HyperPixel-Loop.
 
@@ -1204,12 +1413,12 @@ class PixelForCausalLM(PixelPreTrainedModel):
         """
         k = getattr(self, "coarse_loops", 1) if num_loops is None else int(num_loops)
         if k <= 1 or pixel_values.size(1) <= 1:
-            return self(pixel_values=pixel_values, labels=labels, chunked_loss_bytes=chunked_loss_bytes, z_loss=z_loss, num_loops=k).loss
+            return self(pixel_values=pixel_values, labels=labels, chunked_loss_bytes=chunked_loss_bytes, z_loss=z_loss, num_loops=k, images=images).loss
         targets = labels[:, 1:].round().clamp(0, 255).long()
         with torch.no_grad():
-            base_fused = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=1)
+            base_fused = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=1, images=images)
             nll_base = self._per_byte_nll(base_fused, targets, chunk_bytes=chunked_loss_bytes).detach()
-        think_fused = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=k)
+        think_fused = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=k, images=images)
         nll_think = self._per_byte_nll(think_fused, targets, chunk_bytes=chunked_loss_bytes)
         ig = (nll_base - nll_think).clamp(-ig_clip, ig_clip)
         # Focus directional updates where deeper looping hasn't yet outperformed 1-loop + margin
@@ -1248,6 +1457,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         num_loops=None,
         mtp_weight: float = 0.2,
         dms_weight: float = 0.01,
+        images=None,
         **kwargs,
     ):
         if pixel_values is None or pixel_values.ndim != 3 or pixel_values.shape[-1] != 3:
@@ -1269,7 +1479,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
             if labels is not None and chunked_loss_bytes > 0:
                 if labels.shape != pixel_values.shape:
                     raise ValueError("labels must match pixel_values")
-                fused_hist = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops)
+                fused_hist = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops, images=images)
                 if t > 1 and fused_hist is not None:
                     targets = labels[:, 1:].round().clamp(0, 255).long()
                     loss = self._chunked_cross_entropy(fused_hist, targets, chunked_loss_bytes, z_loss=z_loss)
@@ -1287,8 +1497,8 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 return CausalLMOutput(loss=loss, logits=None)
             fused_for_mtp = None
             if labels is not None and getattr(self, "mtp_horizon", 0) > 0 and t > 1:
-                fused_for_mtp = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops)
-            logits = self._forward_hyperpixel(pixel_values, num_loops=num_loops)
+                fused_for_mtp = self._forward_hyperpixel(pixel_values, return_hidden_for_loss=True, num_loops=num_loops, images=images)
+            logits = self._forward_hyperpixel(pixel_values, num_loops=num_loops, images=images)
 
         loss = None
         if labels is not None:
@@ -1396,7 +1606,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return logits, l_seq[0], bufs_cat
 
     @torch.no_grad()
-    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None):
+    def _generate_photon_cached(self, out, max_new_pixels, temperature, top_k, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None):
         """Bit-exact O(1)-local + L/18 (2-level) or L/36 (3-level) KV-cached autoregressive generation."""
         b, t0, _ = out.shape
         mp, c2, c3 = self.macro_patch, self.coarse_chunk, self.level3_chunk
@@ -1428,6 +1638,8 @@ class PixelForCausalLM(PixelPreTrainedModel):
             x_loc = blk(x_loc)
         l_all = self.local_norm(x_loc)
 
+        vis_prefix = self.encode_images(images) if (images is not None and getattr(self, "vision_enabled", False)) else None
+        n_vis = vis_prefix.size(1) if vis_prefix is not None else 0
         m1 = t0 // mp
         m2 = m1 // c2
         if m1 > 0:
@@ -1455,27 +1667,43 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 m3 = m2 // c3
                 if m3 > 0:
                     c3_in = self._encode_l3(m2_mid[:, : m3 * c3].reshape(b, m3, c3, h))
-                    c3_out, past_kvs = self._run_coarse(c3_in, kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
-                    coarse_pos = m3
+                    if vis_prefix is not None:
+                        c3_mm, past_kvs = self._run_coarse(torch.cat([vis_prefix, c3_in], dim=1), kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
+                        c3_out = c3_mm[:, n_vis:, :]
+                    else:
+                        c3_out, past_kvs = self._run_coarse(c3_in, kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
+                    coarse_pos = n_vis + m3
                     c3_prev = torch.cat([self.start_l3.expand(b, 1, -1), c3_out], dim=1)
                     td3_all = self.l3_up(c3_prev).view(b, c3_prev.size(1) * c3, h)
                     td3_chunk = self.l3_up(c3_out[:, -1:]).view(b, c3, h)
                 else:
-                    past_kvs = None
-                    coarse_pos = 0
+                    if vis_prefix is not None:
+                        _, past_kvs = self._run_coarse(vis_prefix, kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
+                        coarse_pos = n_vis
+                    else:
+                        past_kvs = None
+                        coarse_pos = 0
                     td3_chunk = self.l3_up(self.start_l3.expand(b, 1, -1)).view(b, c3, h)
                     td3_all = td3_chunk
                 c2_out = self.l2_fuse_norm(m2_mid + td3_all[:, :m2] * self.l3_gate)
                 rem_l2 = m2 - m3 * c3
                 m2_accum = [m2_mid[:, m3 * c3 + i, :] for i in range(rem_l2)]
             else:
-                c2_out, past_kvs = self._run_coarse(c2_in, kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
-                coarse_pos = m2
+                if vis_prefix is not None:
+                    c2_mm, past_kvs = self._run_coarse(torch.cat([vis_prefix, c2_in], dim=1), kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
+                    c2_out = c2_mm[:, n_vis:, :]
+                else:
+                    c2_out, past_kvs = self._run_coarse(c2_in, kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
+                coarse_pos = n_vis + m2
                 mid_buf = td3_chunk = m2_accum = None
             td_chunk = self.chunk_up(c2_out[:, -1:]).view(b, c2, h)
         else:
-            past_kvs = None
-            coarse_pos = 0
+            if vis_prefix is not None:
+                _, past_kvs = self._run_coarse(vis_prefix, kv_quant=kv_quant, num_loops=num_loops, pos_offset=0)
+                coarse_pos = n_vis
+            else:
+                past_kvs = None
+                coarse_pos = 0
             if c3 >= 2:
                 mid_buf = l_all.new_zeros((b, self.mid_block.kernel_size - 1, h))
                 td3_chunk = self.l3_up(self.start_l3.expand(b, 1, -1)).view(b, c3, h)
@@ -1714,14 +1942,14 @@ class PixelForCausalLM(PixelPreTrainedModel):
         return torch.cat([out, torch.stack(generated, dim=1)], dim=1)
 
     @torch.no_grad()
-    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None):
+    def generate_pixels(self, pixel_values, max_new_pixels=64, temperature=0.8, top_k=40, use_cache=True, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=False, num_loops=None, images=None):
         self.eval()
         out = pixel_values.unsqueeze(0) if pixel_values.ndim == 2 else pixel_values.clone()
         b = out.size(0)
         max_ctx = self.config.max_position_embeddings
 
         if use_cache and self.architecture == "hyperpixel" and self.coarse_chunk >= 2 and out.size(1) >= 1:
-            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops)
+            return self._generate_photon_cached(out, max_new_pixels, temperature, top_k, kv_quant=kv_quant, speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images)
 
         for _ in range(max_new_pixels):
             if self.architecture == "legacy":
@@ -1733,7 +1961,7 @@ class PixelForCausalLM(PixelPreTrainedModel):
                 out = torch.cat((out, nxt.to(out.dtype)), dim=1)
             else:
                 ctx = out[:, -max_ctx:]
-                r_scores = self(pixel_values=ctx, num_loops=num_loops).logits[:, -1, 0]
+                r_scores = self(pixel_values=ctx, num_loops=num_loops, images=images).logits[:, -1, 0]
                 r_byte = self._sample_byte(r_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
 
                 nxt = torch.zeros((b, 1, 3), dtype=out.dtype, device=out.device)
@@ -1742,20 +1970,20 @@ class PixelForCausalLM(PixelPreTrainedModel):
 
                 for c in (1, 2):
                     ctx = out[:, -max_ctx:]
-                    c_scores = self(pixel_values=ctx, num_loops=num_loops).logits[:, -2, c]
+                    c_scores = self(pixel_values=ctx, num_loops=num_loops, images=images).logits[:, -2, c]
                     c_byte = self._sample_byte(c_scores, temperature, top_k, min_p=min_p, adaptive_temp=adaptive_temp, ban_nul=ban_nul)
                     out[:, -1, c] = c_byte.to(out.dtype)
         return out
 
     @torch.no_grad()
-    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=True, num_loops=None):
+    def generate_text(self, prompt, max_new_pixels=64, temperature=0.8, top_k=40, kv_quant="none", speculative=True, min_p=0.0, adaptive_temp=False, tte_alpha=0.0, ban_nul=True, num_loops=None, images=None):
         from .encoding import encode_text, decode_pixels
 
         prefix = encode_text(prompt).float().unsqueeze(0).to(next(self.parameters()).device)
         return decode_pixels(
             self.generate_pixels(
                 prefix, max_new_pixels, temperature, top_k, kv_quant=kv_quant,
-                speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops,
+                speculative=speculative, min_p=min_p, adaptive_temp=adaptive_temp, tte_alpha=tte_alpha, ban_nul=ban_nul, num_loops=num_loops, images=images,
             )[0],
             errors="replace",
         )
