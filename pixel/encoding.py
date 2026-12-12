@@ -112,3 +112,23 @@ class UTF8TransitionFSM:
 
 encode_text = Text2PixelColor()
 decode_pixels = PixelColor2Text()
+
+
+def encode_prompt_aligned(text: str) -> tuple[torch.Tensor, int]:
+    """Encode a generation prompt aligned to an exact 3-byte RGB pixel boundary (zero trailing NULs).
+
+    For ChatML prompts with a system block, inserts 0-2 spaces before the first `\n<|im_end|>`.
+    Otherwise left-pads 0-2 NUL bytes before byte 0 and returns `(pixels, left_pad_bytes)`.
+    """
+    raw = text.encode("utf-8")
+    pad = (-len(raw)) % 3
+    if pad == 0:
+        px = torch.tensor(list(raw), dtype=torch.uint8).view(-1, 3) if raw else torch.empty((0, 3), dtype=torch.uint8)
+        return px, 0
+    marker = b"\n<|im_end|>"
+    if raw.startswith(b"<|im_start|>system\n") and marker in raw:
+        idx = raw.find(marker)
+        aligned = raw[:idx] + (b" " * pad) + raw[idx:]
+        return torch.tensor(list(aligned), dtype=torch.uint8).view(-1, 3), 0
+    aligned = (b"\x00" * pad) + raw
+    return torch.tensor(list(aligned), dtype=torch.uint8).view(-1, 3), pad

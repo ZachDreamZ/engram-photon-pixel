@@ -1,6 +1,6 @@
 from .configuration_pixel import PixelConfig
 from .modeling_pixel import PixelForCausalLM, FusedChunkedCEFn, SinkhornCoarseMHC, CoarseLRAttnRes, TestTimeEngramMemory
-from .encoding import Text2PixelColor, PixelColor2Text, UTF8TransitionFSM, encode_text, decode_pixels
+from .encoding import Text2PixelColor, PixelColor2Text, UTF8TransitionFSM, encode_text, encode_prompt_aligned, decode_pixels
 from .data import TextDataset, PixelDataCollator
 from .trainer import PixelTrainer, register_auto_classes
 from .optim import Muon, PortableAdamW, HybridMuonAdamW, WSDScheduler, ModelEMA, zeropower_via_newtonschulz, zeropower_via_polar_express
@@ -47,6 +47,7 @@ __all__ = [
     "PixelColor2Text",
     "UTF8TransitionFSM",
     "encode_text",
+    "encode_prompt_aligned",
     "decode_pixels",
     "TextDataset",
     "PixelDataCollator",

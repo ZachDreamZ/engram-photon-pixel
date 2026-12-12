@@ -8,12 +8,13 @@ Implements:
      valid JSON inside `<tool_call>...</tool_call>` during autoregressive generation.
   3. `verify_tool_call_rollout` + `DrGRPOTrainer`: ToolRL-style decomposed verifiable rewards
      (format, tool name, arguments, irrelevance abstention) with Dr. GRPO unnormalized advantages
-     (eliminating length bloat) and NGRPO negative-enhanced fallback on all-fail groups.
+     (eliminating length bloat) and frozen reference-model Schulman reverse-KL anchoring.
 """
 
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import os
 import re
@@ -25,7 +26,7 @@ from typing import Any, Optional
 import torch
 import torch.nn.functional as F
 
-from .encoding import decode_pixels, encode_text
+from .encoding import decode_pixels, encode_prompt_aligned, encode_text
 
 _IM_START_ASSISTANT = b"<|im_start|>assistant\n"
 _IM_END = b"<|im_end|>"
@@ -88,8 +89,11 @@ class ToolCallByteFSM:
         self.escaped: bool = False
         self.closing_idx: int = 0
         if initial_bytes:
-            for b in initial_bytes:
-                self.advance(int(b))
+            raw_init = bytes(int(b) & 0xFF for b in initial_bytes)
+            idx = raw_init.rfind(_IM_START_ASSISTANT)
+            scan = raw_init[idx + len(_IM_START_ASSISTANT):] if idx != -1 else b""
+            for b in scan:
+                self.advance(b)
 
     def _reset_json(self) -> None:
         self.started_json = False
@@ -361,7 +365,7 @@ def load_rlvr_tasks(manifest_path: str) -> list[RLVRTask]:
 
 
 class DrGRPOTrainer:
-    """Single-GPU / consumer-GPU Dr. GRPO + NGRPO verifiable RL step for HyperPixel."""
+    """Single-GPU / consumer-GPU Dr. GRPO + Reference-KL verifiable RL step for HyperPixel."""
 
     def __init__(
         self,
@@ -381,10 +385,16 @@ class DrGRPOTrainer:
         self.kl_beta = float(kl_beta)
         self.constrain_tool_call = bool(constrain_tool_call)
         self.device = next(model.parameters()).device
+        self.ref_model = None
+        if self.kl_beta > 0.0:
+            self.ref_model = copy.deepcopy(model).to(self.device).eval()
+            for p in self.ref_model.parameters():
+                p.requires_grad_(False)
 
     def step(self, task: RLVRTask) -> dict[str, float]:
         self.model.eval()
-        prefix_px = encode_text(task.prompt).float().unsqueeze(0).to(self.device)
+        aligned_px, _ = encode_prompt_aligned(task.prompt)
+        prefix_px = aligned_px.float().unsqueeze(0).to(self.device)
         p_len = prefix_px.size(1)
 
         rollout_px: list[torch.Tensor] = []
@@ -397,6 +407,7 @@ class DrGRPOTrainer:
                     temperature=self.temperature,
                     top_k=40,
                     ban_nul=True,
+                    constrain_utf8=True,
                     constrain_tool_call=self.constrain_tool_call,
                 )
                 resp_text = decode_pixels(gen_px[0, p_len:], errors="replace")
@@ -405,8 +416,8 @@ class DrGRPOTrainer:
                 rollout_px.append(gen_px)
                 rewards.append(verify_rollout(resp_text, task))
 
-        advs = compute_dr_grpo_advantages(rewards)
-        if advs is None:
+        advs = compute_dr_grpo_advantages(rewards, ngrpo_penalty=0.0)
+        if advs is None or all(abs(a) < 1e-8 for a in advs):
             return {"mean_reward": sum(rewards) / len(rewards), "loss": 0.0, "skipped": 1.0}
 
         self.model.train()
@@ -422,10 +433,13 @@ class DrGRPOTrainer:
             tok_lp = lp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
             # Dr. GRPO sum-of-token policy gradient normalized by max_new_bytes (no length bias)
             pg_loss = -(float(adv) * tok_lp.sum()) / max(1, self.max_new_pixels * 3)
-            if self.kl_beta > 0.0:
-                probs = lp.exp()
-                ent = -(probs * lp).sum(dim=-1).mean()
-                pg_loss = pg_loss - self.kl_beta * ent
+            if self.kl_beta > 0.0 and self.ref_model is not None:
+                with torch.no_grad():
+                    ref_logits = self.ref_model(pixel_values=gen_px).logits[:, p_len - 1 : -1].reshape(-1, 256).float()
+                    ref_tok_lp = F.log_softmax(ref_logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+                ratio_log = (ref_tok_lp - tok_lp).clamp(-10.0, 10.0)
+                kl = (ratio_log.exp() - ratio_log - 1.0).mean()
+                pg_loss = pg_loss + self.kl_beta * kl
             scaled = pg_loss / len(rollout_px)
             scaled.backward()
             total_loss += float(scaled.detach())

@@ -238,3 +238,35 @@ def test_coding_and_3d_formatters():
 
     p3d = format_3d_procedural_code("Create a sphere", "import math")
     assert "```python" in p3d
+
+
+def test_prompt_alignment_assistant_fsm_and_ref_kl():
+    from pixel import PixelConfig, PixelForCausalLM, encode_prompt_aligned, ToolCallByteFSM
+    from pixel.posttrain import DrGRPOTrainer
+
+    # 1) ChatML prompt ending mod-3 != 0 aligns cleanly with ZERO trailing NUL bytes
+    chat = "<|im_start|>system\nOnly emit <tool_call> when needed.\n<|im_end|>\n<|im_start|>user\nHi!\n<|im_end|>\n<|im_start|>assistant\n"
+    assert len(chat.encode("utf-8")) % 3 != 0
+    px, lpad = encode_prompt_aligned(chat)
+    assert lpad == 0
+    raw = bytes(px.reshape(-1).tolist())
+    assert len(raw) % 3 == 0 and raw.endswith(b"<|im_start|>assistant\n") and b"\x00" not in raw
+
+    # Plain unaligned text left-pads rather than right-padding NULs at the end
+    px2, lpad2 = encode_prompt_aligned("hello")
+    assert lpad2 == 1 and px2.shape == (2, 3) and int(px2[-1, -1]) == ord("o")
+
+    # 2) ToolCallByteFSM must NOT latch onto <tool_call> mentioned in system prompt
+    fsm = ToolCallByteFSM(list(raw))
+    assert not fsm.in_tool_call
+    for b in b"<tool_call>":
+        fsm.advance(b)
+    assert fsm.in_tool_call
+
+    # 3) DrGRPOTrainer creates a frozen reference model when kl_beta > 0
+    cfg = PixelConfig(hidden_size=32, num_hidden_layers=2, num_attention_heads=2, intermediate_size=64, max_position_embeddings=64, use_engram=False)
+    m = PixelForCausalLM(cfg)
+    opt = torch.optim.AdamW(m.parameters(), lr=1e-4)
+    tr = DrGRPOTrainer(m, opt, kl_beta=0.05)
+    assert tr.ref_model is not None
+    assert all(not p.requires_grad for p in tr.ref_model.parameters())
