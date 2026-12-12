@@ -614,7 +614,10 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
             raise ValueError("Cannot pass both --resume and --init-from")
         resume_state = read_checkpoint(args.resume)
         cfg = PixelConfig.from_dict(resume_state["model_config"])
-        args.ctx = cfg.max_position_embeddings * 3
+        gran = preset_granularity(cfg)
+        saved_ctx = int(resume_state.get("args", {}).get("ctx", 0) or 0)
+        raw_ctx = args.ctx if args.ctx != 4096 else (saved_ctx or min(cfg.max_position_embeddings * 3, 4096))
+        args.ctx = max(2 * gran, (min(raw_ctx, cfg.max_position_embeddings * 3) // gran) * gran)
         model = PixelForCausalLM.from_pretrained(args.resume)
         if is_master:
             print(f"[train] resumed weights+config from {args.resume}")
@@ -629,7 +632,9 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
                 setattr(cfg, k, getattr(mm_cfg, k))
             if args.image_size > 0:
                 cfg.vision_image_size = int(args.image_size)
-        args.ctx = cfg.max_position_embeddings * 3
+        gran = preset_granularity(cfg)
+        raw_ctx = args.ctx if args.ctx != 4096 else min(cfg.max_position_embeddings * 3, 4096)
+        args.ctx = max(2 * gran, (min(raw_ctx, cfg.max_position_embeddings * 3) // gran) * gran)
         model = PixelForCausalLM(cfg)
         sf_path = os.path.join(args.init_from, "model.safetensors")
         if os.path.isfile(sf_path):
