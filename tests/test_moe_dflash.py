@@ -171,6 +171,7 @@ def test_latent_moe_sparse_paths_exact_and_fp16_safe():
         top_w, top_idx = probs.topk(mod.top_k, dim=-1)
         top_w = (top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype)
         z = mod.latent_in(x).reshape(b * t, -1)
+        z = F.rms_norm(z.float(), (z.size(-1),), eps=1e-6).to(z.dtype)
         flat_idx = top_idx.reshape(b * t, mod.top_k)
         flat_w = top_w.reshape(b * t, mod.top_k)
         routed = torch.zeros_like(z)
@@ -183,6 +184,7 @@ def test_latent_moe_sparse_paths_exact_and_fp16_safe():
             u, v = mod.experts_w12[e_id](ze).chunk(2, dim=-1)
             ye = mod.experts_w3[e_id](u * F.silu(v)) * flat_w[tok_pos, slot_pos].unsqueeze(-1)
             routed.index_add_(0, tok_pos, ye.to(routed.dtype))
+        routed = F.rms_norm(routed.float(), (routed.size(-1),), eps=1e-6).to(z.dtype)
         return shared_out + mod.latent_out(routed.view(b, t, -1))
 
     # Path 1: single-token eager decode (n_tok=1, eval)

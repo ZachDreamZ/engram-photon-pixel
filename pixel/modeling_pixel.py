@@ -495,7 +495,8 @@ class LatentMoEFFN(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, t, d = x.shape
         su, sv = self.shared_w12(x).chunk(2, dim=-1)
-        shared_out = self.shared_w3(su * F.silu(sv))
+        shared_act = (su.float() * F.silu(sv.float())).to(x.dtype)
+        shared_out = self.shared_w3(shared_act)
 
         probs = torch.softmax(self.router(x).float(), dim=-1)
         top_w, top_idx = probs.topk(self.top_k, dim=-1)
@@ -511,6 +512,7 @@ class LatentMoEFFN(nn.Module):
         n_tok = b * t
         z = self.latent_in(x).reshape(n_tok, -1)
         d_lat = z.size(-1)
+        z = F.rms_norm(z.float(), (d_lat,), eps=1e-6).to(z.dtype)
         m = n_tok * self.top_k
         flat_idx = top_idx.reshape(m)
         flat_w = top_w.reshape(m).to(z.dtype)
@@ -522,8 +524,9 @@ class LatentMoEFFN(nn.Module):
             for k in range(self.top_k):
                 e_id = int(flat_idx[k].item())
                 u, v = self.experts_w12[e_id](z).chunk(2, dim=-1)
-                ye = self.experts_w3[e_id](u * F.silu(v))
+                ye = self.experts_w3[e_id]((u.float() * F.silu(v.float())).to(z.dtype))
                 routed = routed + ye.to(routed.dtype) * flat_w[k]
+            routed = F.rms_norm(routed.float(), (d_lat,), eps=1e-6).to(z.dtype)
             return shared_out + self.latent_out(routed.view(b, t, -1))
 
         w12 = torch.stack([e.weight for e in self.experts_w12], dim=0).to(z.dtype)  # [E, 2*F, D]
@@ -535,8 +538,9 @@ class LatentMoEFFN(nn.Module):
             w12_sel = w12.index_select(0, flat_idx)                                 # [M, 2*F, D]
             w3_sel = w3.index_select(0, flat_idx)                                   # [M, D, F]
             u, v = torch.bmm(z_rep, w12_sel.transpose(1, 2)).chunk(2, dim=-1)
-            ye = torch.bmm(u * F.silu(v), w3_sel.transpose(1, 2)).squeeze(1)        # [M, D]
+            ye = torch.bmm((u.float() * F.silu(v.float())).to(z.dtype), w3_sel.transpose(1, 2)).squeeze(1)        # [M, D]
             routed = (ye.view(n_tok, self.top_k, d_lat) * flat_w.view(n_tok, self.top_k, 1)).sum(dim=1)
+            routed = F.rms_norm(routed.float(), (d_lat,), eps=1e-6).to(z.dtype)
             return shared_out + self.latent_out(routed.view(b, t, -1))
 
         # Path 3: training & prefill (true sparse top_k capacity-padded bmm, zero graph breaks,
@@ -562,11 +566,12 @@ class LatentMoEFFN(nn.Module):
         buf = buf.view(self.num_experts, cap, d_lat)
 
         u, v = torch.bmm(buf, w12.transpose(1, 2)).chunk(2, dim=-1)
-        ye = torch.bmm(u * F.silu(v), w3.transpose(1, 2)).view(self.num_experts * cap, d_lat)
+        ye = torch.bmm((u.float() * F.silu(v.float())).to(z.dtype), w3.transpose(1, 2)).view(self.num_experts * cap, d_lat)
 
         y_sel = ye.index_select(0, flat_pos) * (flat_w.unsqueeze(-1) * in_cap_f)
         routed = torch.zeros_like(z)
         routed.index_add_(0, tok_ids, y_sel)
+        routed = F.rms_norm(routed.float(), (d_lat,), eps=1e-6).to(z.dtype)
         return shared_out + self.latent_out(routed.view(b, t, -1))
 
 
