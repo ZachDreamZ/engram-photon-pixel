@@ -25,6 +25,7 @@ Examples
 """
 
 import argparse
+from contextlib import nullcontext
 import glob
 import json
 import math
@@ -33,6 +34,9 @@ import time
 
 import numpy as np
 import torch
+import torch.distributed as dist
+import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from pixel import (
     HybridMuonAdamW,
@@ -402,8 +406,44 @@ def read_checkpoint(path):
 
 
 # --------------------------------------------------------------------------- #
-# Train / eval
+# Train / eval (+ torchrun DDP helper)
 # --------------------------------------------------------------------------- #
+class _DDPForwardWrapper(nn.Module):
+    """Routes both standard forward and compute_rlp_loss through DDP.forward()
+    so gradient all-reduce and no_sync() work identically across all loss modes."""
+
+    def __init__(self, module: PixelForCausalLM):
+        super().__init__()
+        self.module = module
+
+    def forward(
+        self,
+        pixel_values,
+        labels,
+        *,
+        chunked_loss_bytes: int,
+        z_loss: float,
+        num_loops=None,
+        rlp_weight: float = 0.0,
+    ):
+        cfg = self.module.config
+        if rlp_weight > 0.0 and (num_loops or getattr(cfg, "coarse_loops", 1)) > 1:
+            return self.module.compute_rlp_loss(
+                pixel_values=pixel_values,
+                labels=labels,
+                num_loops=num_loops,
+                chunked_loss_bytes=chunked_loss_bytes,
+                z_loss=z_loss,
+                rlp_weight=rlp_weight,
+            )
+        return self.module(
+            pixel_values=pixel_values,
+            labels=labels,
+            chunked_loss_bytes=chunked_loss_bytes,
+            z_loss=z_loss,
+            num_loops=num_loops,
+        ).loss
+
 @torch.no_grad()
 def evaluate(model, corpus, args, device, amp_ctx):
     model.eval()
@@ -421,12 +461,34 @@ def evaluate(model, corpus, args, device, amp_ctx):
 
 def main(argv=None):
     args = parse_args(argv)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    ddp = world_size > 1
+    is_master = (rank == 0)
+
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     if args.threads > 0:
         torch.set_num_threads(args.threads)
 
     device, backend = detect_device(None if args.device == "auto" else args.device)
+    if ddp:
+        dist_backend = "nccl" if backend in ("cuda", "rocm") else "gloo"
+        if backend in ("cuda", "rocm"):
+            torch.cuda.set_device(local_rank)
+            device = torch.device(f"cuda:{local_rank}")
+        dist.init_process_group(backend=dist_backend)
+
+    try:
+        _run_train(args, device, backend, ddp=ddp, world_size=world_size,
+                   rank=rank, local_rank=local_rank, is_master=is_master)
+    finally:
+        if ddp and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_master):
     base_ctx, base_scaler, base_dtype = get_amp_config(device, backend)
     amp_ctx, amp_dtype = amp_context(device, backend, args.dtype, base_ctx, base_dtype)
     if amp_dtype is torch.float16 and backend in ("cuda", "rocm"):
@@ -440,12 +502,14 @@ def main(argv=None):
         cfg = PixelConfig.from_dict(resume_state["model_config"])
         args.ctx = cfg.max_position_embeddings * 3
         model = PixelForCausalLM.from_pretrained(args.resume)
-        print(f"[train] resumed weights+config from {args.resume}")
+        if is_master:
+            print(f"[train] resumed weights+config from {args.resume}")
     else:
         cfg, args.ctx = build_config(args)
         model = PixelForCausalLM(cfg)
 
-    corpus = ByteCorpus(load_corpus(args.data, args.ext), args.ctx, args.val_frac, args.seed)
+    # Distinct per-rank sampling seeds so DDP workers see different training slices
+    corpus = ByteCorpus(load_corpus(args.data, args.ext), args.ctx, args.val_frac, args.seed + rank * 1009)
     model.to(device)
 
     if not args.no_grad_checkpoint:
@@ -454,8 +518,18 @@ def main(argv=None):
             model.gradient_checkpointing = True
     model.train()
 
+    raw_model = model
+    if ddp:
+        ddp_kwargs = {"find_unused_parameters": True, "gradient_as_bucket_view": True}
+        if backend in ("cuda", "rocm"):
+            ddp_kwargs["device_ids"] = [local_rank]
+            ddp_kwargs["output_device"] = local_rank
+        train_model = DDP(_DDPForwardWrapper(raw_model), **ddp_kwargs)
+    else:
+        train_model = _DDPForwardWrapper(raw_model)
+
     opt = HybridMuonAdamW(
-        model,
+        raw_model,
         muon_lr=args.lr_muon,
         adam_lr=args.lr_adam,
         ns_steps=args.ns_steps,
@@ -474,27 +548,30 @@ def main(argv=None):
         start_step = int(resume_state["step"])
         best_val = float(resume_state.get("best_val", float("inf")))
 
-    total, trainable, muon_n, adam_n = param_report(model, opt)
+    total, trainable, muon_n, adam_n = param_report(raw_model, opt)
     switch_step = int(args.steps * args.switch_at) if 0 < args.switch_at < 1 else None
     level = 3 * cfg.macro_patch * max(1, cfg.coarse_chunk) * (
         cfg.level3_chunk if (cfg.coarse_chunk >= 2 and cfg.level3_chunk >= 2) else 1)
 
-    print(
-        f"[train] backend={backend} device={device} dtype={str(amp_dtype).replace('torch.', '')} "
-        f"preset={args.preset} L/{level} d={cfg.hidden_size} layers={cfg.num_hidden_layers} "
-        f"ctx={args.ctx}B batch={args.batch_size}x{args.grad_accum} "
-        f"steps={args.steps} resume_from={start_step}"
-    )
-    print(
-        f"[train] params={total:,} trainable={trainable:,} | muon={muon_n:,} adam={adam_n:,} "
-        f"| opt_state={opt.optimizer_state_bytes() / 2 ** 20:.2f} MB fp32"
-    )
-
-    os.makedirs(args.output_dir, exist_ok=True)
+    if is_master:
+        ddp_tag = f" ddp={world_size}x" if ddp else ""
+        print(
+            f"[train] backend={backend} device={device}{ddp_tag} dtype={str(amp_dtype).replace('torch.', '')} "
+            f"preset={args.preset} L/{level} d={cfg.hidden_size} layers={cfg.num_hidden_layers} "
+            f"ctx={args.ctx}B batch={args.batch_size}x{args.grad_accum}"
+            f"{f'x{world_size}' if ddp else ''} steps={args.steps} resume_from={start_step}"
+        )
+        print(
+            f"[train] params={total:,} trainable={trainable:,} | muon={muon_n:,} adam={adam_n:,} "
+            f"| opt_state={opt.optimizer_state_bytes() / 2 ** 20:.2f} MB fp32"
+        )
+        os.makedirs(args.output_dir, exist_ok=True)
+        json.dump(vars(args), open(os.path.join(args.output_dir, "run_config.json"), "w"), indent=2)
     log_path = os.path.join(args.output_dir, "metrics.jsonl")
-    json.dump(vars(args), open(os.path.join(args.output_dir, "run_config.json"), "w"), indent=2)
+    if ddp:
+        dist.barrier()
 
-    bytes_per_step = args.batch_size * args.grad_accum * args.ctx
+    bytes_per_step = args.batch_size * args.grad_accum * args.ctx * world_size
     tokens_seen = start_step * bytes_per_step
     t0 = time.time()
     last_log = t0
@@ -522,16 +599,20 @@ def main(argv=None):
         if wsd is not None:
             scale = wsd.get_lr_scale(step)
             if wsd.should_save_pre_cooldown(step) and step > start_step:
-                save_checkpoint(model, opt, cfg, args, step, best_val,
-                                os.path.join(args.output_dir, "pre_cooldown"))
-                print(f"[train] step {step}: saved shock-free pre_cooldown/ checkpoint")
+                if is_master:
+                    save_checkpoint(raw_model, opt, cfg, args, step, best_val,
+                                    os.path.join(args.output_dir, "pre_cooldown"))
+                    print(f"[train] step {step}: saved shock-free pre_cooldown/ checkpoint")
+                if ddp:
+                    dist.barrier()
         else:
             resume_warmup = min(100, max(1, (args.steps - start_step) // 20)) if start_step > 0 else 0
             scale = lr_scale(step, args.steps, args.warmup_frac, args.min_lr_frac, resume_step=start_step, resume_warmup=resume_warmup)
         opt.set_lr_scale(scale)
         if switch_step is not None and step == switch_step:
             opt.switch_to_adamw()
-            print(f"[train] step {step}: switched all params to AdamW (river-valley refinement)")
+            if is_master:
+                print(f"[train] step {step}: switched all params to AdamW (river-valley refinement)")
 
         opt.zero_grad(set_to_none=True)
         step_loss, step_lr = 0.0, 0.0
@@ -541,27 +622,36 @@ def main(argv=None):
             k_cur = None
             if getattr(args, "mixed_loops", False) and getattr(cfg, "coarse_loops", 1) > 1:
                 k_cur = 1 + ((step * args.grad_accum + micro_i) % cfg.coarse_loops)
-            with amp_ctx():
-                if getattr(args, "rlp_weight", 0.0) > 0.0 and (k_cur or getattr(cfg, "coarse_loops", 1)) > 1:
-                    loss = model.compute_rlp_loss(
-                        pixel_values=x, labels=x, num_loops=k_cur,
+            sync_ctx = train_model.no_sync() if (ddp and micro_i < args.grad_accum - 1) else nullcontext()
+            with sync_ctx:
+                with amp_ctx():
+                    loss = train_model(
+                        pixel_values=x,
+                        labels=x,
                         chunked_loss_bytes=args.chunked_loss_bytes,
-                        z_loss=args.z_loss, rlp_weight=args.rlp_weight,
+                        z_loss=args.z_loss,
+                        num_loops=k_cur,
+                        rlp_weight=getattr(args, "rlp_weight", 0.0),
                     ) / args.grad_accum
-                else:
-                    loss = model(pixel_values=x, labels=x,
-                                 chunked_loss_bytes=args.chunked_loss_bytes,
-                                 z_loss=args.z_loss, num_loops=k_cur).loss / args.grad_accum
-            if not torch.isfinite(loss):
-                nonfinite = True
-                break
-            (scaler.scale(loss) if scaler is not None else loss).backward()
-            step_loss += float(loss.detach())
+                if not torch.isfinite(loss):
+                    nonfinite = True
+                    if not ddp:
+                        break
+                    # In DDP, still finish microsteps or sync nonfinite below cleanly
+                    continue
+                (scaler.scale(loss) if scaler is not None else loss).backward()
+                step_loss += float(loss.detach())
         step_lr = opt.adam.param_groups[0]["lr"] if opt.adam is not None else opt.muon_lr
+
+        if ddp:
+            nf_t = torch.tensor(1 if nonfinite else 0, device=device, dtype=torch.int32)
+            dist.all_reduce(nf_t, op=dist.ReduceOp.MAX)
+            nonfinite = bool(nf_t.item())
 
         if nonfinite:
             opt.zero_grad(set_to_none=True)
-            print(f"[train] step {step}: non-finite loss, skipped")
+            if is_master:
+                print(f"[train] step {step}: non-finite loss, skipped")
             continue
 
         if scaler is not None:
@@ -571,12 +661,18 @@ def main(argv=None):
                 scaler.unscale_(opt.adam)
 
         if args.grad_clip > 0:
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            if not torch.isfinite(grad_norm):
+            grad_norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
+            grad_bad = not torch.isfinite(grad_norm)
+            if ddp:
+                gb_t = torch.tensor(1 if grad_bad else 0, device=device, dtype=torch.int32)
+                dist.all_reduce(gb_t, op=dist.ReduceOp.MAX)
+                grad_bad = bool(gb_t.item())
+            if grad_bad:
                 opt.zero_grad(set_to_none=True)
                 if scaler is not None:
                     scaler.update()
-                print(f"[train] step {step}: non-finite grad_norm ({float(grad_norm)}), skipped")
+                if is_master:
+                    print(f"[train] step {step}: non-finite grad_norm ({float(grad_norm)}), skipped")
                 continue
 
         if scaler is not None:
@@ -591,14 +687,20 @@ def main(argv=None):
             opt.step()
         if args.ema_decay > 0.0 and step >= ema_start:
             if ema is None:
-                ema = ModelEMA(model, decay=args.ema_decay)
+                ema = ModelEMA(raw_model, decay=args.ema_decay)
             else:
-                ema.update(model)
+                ema.update(raw_model)
+
+        if ddp:
+            loss_t = torch.tensor(step_loss, device=device, dtype=torch.float32)
+            dist.all_reduce(loss_t, op=dist.ReduceOp.SUM)
+            step_loss = float(loss_t.item()) / world_size
+
         tokens_seen += bytes_per_step
         window_loss += step_loss
         window_steps += 1
 
-        if args.log_every and (step + 1) % args.log_every == 0:
+        if is_master and args.log_every and (step + 1) % args.log_every == 0:
             now = time.time()
             dt, db = now - last_log, tokens_seen - last_log_tokens
             bps = db / max(1e-9, dt)
@@ -621,39 +723,46 @@ def main(argv=None):
             window_loss, window_steps = 0.0, 0
 
         if args.eval_every and (step + 1) % args.eval_every == 0:
-            val = evaluate(model, corpus, args, device, amp_ctx)
-            print(f"[eval] step {step + 1}: val loss {val:.4f} | val bpb {val / LN2:.4f}")
-            with open(log_path, "a") as f:
-                f.write(json.dumps({"step": step + 1, "val_loss": val, "val_bpb": val / LN2}) + "\n")
-            if val < best_val:
-                best_val = val
-                save_checkpoint(model, opt, cfg, args, step + 1, best_val,
-                                os.path.join(args.output_dir, "best"))
+            if is_master:
+                val = evaluate(raw_model, corpus, args, device, amp_ctx)
+                print(f"[eval] step {step + 1}: val loss {val:.4f} | val bpb {val / LN2:.4f}")
+                with open(log_path, "a") as f:
+                    f.write(json.dumps({"step": step + 1, "val_loss": val, "val_bpb": val / LN2}) + "\n")
+                if val < best_val:
+                    best_val = val
+                    save_checkpoint(raw_model, opt, cfg, args, step + 1, best_val,
+                                    os.path.join(args.output_dir, "best"))
+            if ddp:
+                dist.barrier()
 
         if args.save_every and (step + 1) % args.save_every == 0:
-            save_checkpoint(model, opt, cfg, args, step + 1, best_val,
-                            os.path.join(args.output_dir, "last"))
+            if is_master:
+                save_checkpoint(raw_model, opt, cfg, args, step + 1, best_val,
+                                os.path.join(args.output_dir, "last"))
+            if ddp:
+                dist.barrier()
 
-    save_checkpoint(model, opt, cfg, args, args.steps, best_val, os.path.join(args.output_dir, "last"))
-    if ema is not None:
-        ema.apply_to(model)
-        if args.eval_every:
-            ema_val = evaluate(model, corpus, args, device, amp_ctx)
-            print(f"[eval] post-cooldown EMA: val loss {ema_val:.4f} | val bpb {ema_val / LN2:.4f}")
-            with open(log_path, "a") as f:
-                f.write(json.dumps({"step": args.steps, "ema_val_loss": ema_val, "ema_val_bpb": ema_val / LN2}) + "\n")
-            if ema_val < best_val:
-                best_val = ema_val
-                save_checkpoint(model, opt, cfg, args, args.steps, best_val,
-                                os.path.join(args.output_dir, "best"))
-        save_checkpoint(model, opt, cfg, args, args.steps, best_val, os.path.join(args.output_dir, "ema"))
-    elapsed = time.time() - t0
-    print(
-        f"[train] done | {args.steps - start_step} steps | {tokens_seen / 2 ** 20:.2f} MiB seen "
-        f"| {(tokens_seen - start_step * bytes_per_step) / max(1e-9, elapsed) / 1024:.1f} KB/s "
-        f"| best val bpb {best_val / LN2:.4f} | saved -> {args.output_dir}"
-    )
-
-
+    if is_master:
+        save_checkpoint(raw_model, opt, cfg, args, args.steps, best_val, os.path.join(args.output_dir, "last"))
+        if ema is not None:
+            ema.apply_to(raw_model)
+            if args.eval_every:
+                ema_val = evaluate(raw_model, corpus, args, device, amp_ctx)
+                print(f"[eval] post-cooldown EMA: val loss {ema_val:.4f} | val bpb {ema_val / LN2:.4f}")
+                with open(log_path, "a") as f:
+                    f.write(json.dumps({"step": args.steps, "ema_val_loss": ema_val, "ema_val_bpb": ema_val / LN2}) + "\n")
+                if ema_val < best_val:
+                    best_val = ema_val
+                    save_checkpoint(raw_model, opt, cfg, args, args.steps, best_val,
+                                    os.path.join(args.output_dir, "best"))
+            save_checkpoint(raw_model, opt, cfg, args, args.steps, best_val, os.path.join(args.output_dir, "ema"))
+        elapsed = time.time() - t0
+        print(
+            f"[train] done | {args.steps - start_step} steps | {tokens_seen / 2 ** 20:.2f} MiB seen "
+            f"| {(tokens_seen - start_step * bytes_per_step) / max(1e-9, elapsed) / 1024:.1f} KB/s "
+            f"| best val bpb {best_val / LN2:.4f} | saved -> {args.output_dir}"
+        )
+    if ddp:
+        dist.barrier()
 if __name__ == "__main__":
     main()
