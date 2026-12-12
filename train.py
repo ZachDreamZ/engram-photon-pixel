@@ -833,20 +833,17 @@ def _run_train(args, device, backend, *, ddp, world_size, rank, local_rank, is_m
                         image_gen_weight=getattr(args, "image_gen_weight", 0.0),
                         sft_mask_assistant=getattr(args, "sft_mask_assistant", False),
                     ) / args.grad_accum
-                if not torch.isfinite(loss):
+                micro_bad = not torch.isfinite(loss)
+                if ddp:
+                    nf_m = torch.tensor(1 if micro_bad else 0, device=device, dtype=torch.int32)
+                    dist.all_reduce(nf_m, op=dist.ReduceOp.MAX)
+                    micro_bad = bool(nf_m.item())
+                if micro_bad:
                     nonfinite = True
-                    if not ddp:
-                        break
-                    # In DDP, still finish microsteps or sync nonfinite below cleanly
-                    continue
+                    break
                 (scaler.scale(loss) if scaler is not None else loss).backward()
                 step_loss += float(loss.detach())
         step_lr = opt.adam.param_groups[0]["lr"] if opt.adam is not None else opt.muon_lr
-
-        if ddp:
-            nf_t = torch.tensor(1 if nonfinite else 0, device=device, dtype=torch.int32)
-            dist.all_reduce(nf_t, op=dist.ReduceOp.MAX)
-            nonfinite = bool(nf_t.item())
 
         if nonfinite:
             opt.zero_grad(set_to_none=True)
